@@ -392,7 +392,7 @@ is unprobed — never conflated with `unsupported`.
 ### 7.1 Upstream freshness self-check
 
 `caps` records what the engine *claims*; it cannot by itself notice that a
-host renamed a key. `freshness::SHEETS` is the human-reviewed snapshot that
+host renamed a key. `freshness::sheets()` is the human-reviewed snapshot that
 closes that gap. Each target harness row records:
 
 - the host-native event key for every DSL event it fires,
@@ -417,8 +417,9 @@ sheet ── event exists in caps?          (else CapsEventMissing)
 
 The audit is offline and deterministic — no host probing at test time. When
 a host ships a hook change, update the row and its `reviewed` date in the
-same change; the test suite fails until `caps`, `install::harnesses` and the
-sheet agree again.
+same change; the test suite fails until the A4AA-owned `caps` matrix, the A4AA
+harness catalog (`a4aa::hooks::harnesses`, re-exported as `install::harnesses`)
+and the sheet agree again.
 
 ## 8. Mounted scope rules (orthogonal mechanism)
 

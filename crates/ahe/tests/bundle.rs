@@ -3006,7 +3006,7 @@ fn a_conflicts_preview_reports_an_unresolved_journal_mark() {
         conflicts.iter().any(|c| matches!(
             c,
             BundleConflict::PendingJournal { path, target }
-                if *path == journal && *target == PathBuf::from(&artifact_path)
+                if *path == journal && target == std::path::Path::new(&artifact_path)
         )),
         "{conflicts:?}"
     );

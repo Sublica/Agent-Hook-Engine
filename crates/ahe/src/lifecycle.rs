@@ -25,11 +25,12 @@
 //! and performs the reaction, emitting a hook contract on stdout.
 
 use crate::eval::{self, State};
-use crate::install::{self, harnesses, Artifact, HookDecl, HookIntent, HookSurface, WriteMode};
+use crate::install::{self, Artifact, HookDecl, HookIntent, WriteMode};
 use crate::install::{HookEvent, InstallationPlan, Support};
 use crate::model::{collect_expr, Expr, Patterns};
+use a4aa::hooks::{operator, HookOps};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -302,43 +303,6 @@ fn intent_of(binding: &Binding) -> HookIntent {
     })
 }
 
-/// The native store key for `event` on `surface`, mirroring the dialect
-/// selection [`install::adapt`] performs — the query half of the
-/// pushdown, kept beside the emission half so unsupported points and the
-/// fallback report agree with what `adapt` would write.
-fn native_key(surface: &HookSurface, event: HookEvent) -> Option<&'static str> {
-    match surface {
-        HookSurface::None => None,
-        HookSurface::Claude { events, .. } | HookSurface::ClaudeBundle { events, .. } => {
-            events.contains(&event).then(|| event.claude_name())
-        }
-        HookSurface::NamedBundle { map, .. }
-        | HookSurface::Flat { map, .. }
-        | HookSurface::FlatBundle { map, .. }
-        | HookSurface::Extension { map, .. } => map
-            .iter()
-            .find(|(mapped, _)| *mapped == event)
-            .map(|(_, native)| *native),
-    }
-}
-
-/// Whether a binding's reaction is admissible on this surface: generated
-/// extension observers can only observe — an `Enforce`/`Inject`/`Rewrite`
-/// intent honestly reports unsupported there.
-fn surface_support(surface: &HookSurface, binding: &Binding) -> Support {
-    let Some(_) = native_key(surface, binding.event) else {
-        return Support::Unsupported;
-    };
-    if matches!(surface, HookSurface::Extension { .. }) && intent_of(binding) != HookIntent::Notify
-    {
-        return Support::Unsupported;
-    }
-    match surface {
-        HookSurface::Claude { .. } | HookSurface::ClaudeBundle { .. } => Support::Native,
-        _ => Support::Adapted,
-    }
-}
-
 // ------------------------------ fallback ----------------------------------
 
 /// Candidate degradation events when a lifecycle point is not carried —
@@ -366,13 +330,13 @@ const FALLBACKS: &[(HookEvent, &[HookEvent])] = &[
 /// The fallback note for an unsupported event: the first supported
 /// degradation candidate, or the honest "poll externally" when the store
 /// offers nothing the event could degrade onto.
-fn fallback_note(surface: &HookSurface, event: HookEvent) -> String {
-    if matches!(surface, HookSurface::None) {
+fn fallback_note(ops: &dyn HookOps, event: HookEvent) -> String {
+    if matches!(ops.descriptor().surface, install::HookSurface::None) {
         return "no hook store — poll the runtime externally".to_owned();
     }
     if let Some((_, candidates)) = FALLBACKS.iter().find(|(e, _)| *e == event) {
         for candidate in *candidates {
-            if native_key(surface, *candidate).is_some() {
+            if ops.native_key(*candidate).is_some() {
                 return format!(
                     "no native {} event; degrade onto {}",
                     event.kebab_name(),
@@ -404,32 +368,22 @@ pub struct EventCaps {
 /// an `Unsupported` row always carries the fallback a caller can degrade
 /// onto instead of discovering the gap after install.
 pub fn capabilities(harness: &str) -> Option<Vec<EventCaps>> {
-    let harness = harnesses::named(harness)?;
-    Some(
-        HookEvent::ALL
-            .iter()
-            .map(|&event| {
-                let native = native_key(&harness.surface, event);
-                EventCaps {
-                    event: event.kebab_name(),
-                    support: if native.is_some() {
-                        match &harness.surface {
-                            HookSurface::Claude { .. } | HookSurface::ClaudeBundle { .. } => {
-                                Support::Native
-                            }
-                            _ => Support::Adapted,
-                        }
-                    } else {
-                        Support::Unsupported
-                    },
-                    native,
-                    fallback: native
-                        .is_none()
-                        .then(|| fallback_note(&harness.surface, event)),
-                }
-            })
-            .collect(),
-    )
+    Some(capabilities_with(operator(harness)?))
+}
+
+pub fn capabilities_with(ops: &dyn HookOps) -> Vec<EventCaps> {
+    HookEvent::ALL
+        .iter()
+        .map(|&event| {
+            let native = ops.native_key(event);
+            EventCaps {
+                event: event.kebab_name(),
+                support: ops.support(event, HookIntent::Notify),
+                native,
+                fallback: native.is_none().then(|| fallback_note(ops, event)),
+            }
+        })
+        .collect()
 }
 
 // ------------------------------ lowering ----------------------------------
@@ -490,16 +444,21 @@ struct Lowered {
 /// pushdown never silently drops a lifecycle point.
 fn lower(
     set: &str,
-    harness: &str,
+    ops: &dyn HookOps,
     bindings: &[Binding],
     state_dir: &str,
 ) -> Result<Lowered, Vec<String>> {
-    let Some(descriptor) = harnesses::named(harness) else {
-        return Err(vec![format!("unknown harness target {harness:?}")]);
-    };
+    let harness = ops.descriptor().id;
+    let issues = validate(set, bindings);
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+    if !valid_name(harness) {
+        return Err(vec!["invalid operator id".into()]);
+    }
     let mut lowered = Lowered::default();
     for binding in bindings {
-        let mut support = surface_support(&descriptor.surface, binding);
+        let mut support = ops.support(binding.event, intent_of(binding));
         // An unenforceable combination: an Enforce intent on a surface
         // that cannot spell a host-observable denial for the bound event
         // would abstain on every unresolved outcome — a silent pass.
@@ -507,7 +466,7 @@ fn lower(
         // never veto.
         let unenforceable = support != Support::Unsupported
             && intent_of(binding) == HookIntent::Enforce
-            && !deny_possible(harness, binding.event);
+            && !deny_possible(ops, binding.event);
         // A Prompt reaction is only as deliverable as the channel that
         // would carry it: probe the emitter once at declaration so a
         // binding whose context can never reach the host (antigravity's
@@ -515,7 +474,7 @@ fn lower(
         // adapting a hook that fails on every delivery.
         let undeliverable = support != Support::Unsupported
             && matches!(binding.reaction, Reaction::Prompt { .. })
-            && !prompt_deliverable(harness, binding.event);
+            && !prompt_deliverable(ops, binding.event);
         if unenforceable || undeliverable {
             support = Support::Unsupported;
         }
@@ -529,7 +488,7 @@ fn lower(
                 } else if undeliverable {
                     "event's output channel refuses prompt context — reaction cannot deliver".to_owned()
                 } else {
-                    fallback_note(&descriptor.surface, binding.event)
+                    fallback_note(ops, binding.event)
                 }),
             }),
             _ => {
@@ -540,7 +499,7 @@ fn lower(
                 lowered.report.push(install::SupportEntry {
                     item,
                     support,
-                    note: native_key(&descriptor.surface, binding.event)
+                    note: ops.native_key( binding.event)
                         .map(|native| format!("native event {native}")),
                 });
             }
@@ -561,17 +520,19 @@ pub fn plan(
     bindings: &[Binding],
     state_dir: &str,
 ) -> Result<InstallationPlan, Vec<String>> {
-    let issues = validate(set, bindings);
-    if !issues.is_empty() {
-        return Err(issues);
-    }
-    let lowered = lower(set, harness, bindings, state_dir)?;
-    let Some(descriptor) = harnesses::named(harness) else {
-        return Err(vec![format!("unknown harness target {harness:?}")]);
-    };
-    let mut plan = install::adapt(&descriptor.surface, &lowered.decls);
-    // The per-binding report replaces adapt's per-event rows — item names
-    // stay attributable when several bindings share one event.
+    let ops =
+        operator(harness).ok_or_else(|| vec![format!("unknown harness target {harness:?}")])?;
+    plan_with(ops, set, bindings, state_dir)
+}
+
+pub fn plan_with(
+    ops: &dyn HookOps,
+    set: &str,
+    bindings: &[Binding],
+    state_dir: &str,
+) -> Result<InstallationPlan, Vec<String>> {
+    let lowered = lower(set, ops, bindings, state_dir)?;
+    let mut plan = ops.lower(&lowered.decls);
     plan.report = lowered.report;
     plan.artifacts.extend(lowered.artifacts);
     Ok(plan)
@@ -590,14 +551,21 @@ pub fn bundle(
     bindings: &[Binding],
     state_dir: &str,
 ) -> Result<install::Bundle, Vec<String>> {
-    let issues = validate(set, bindings);
-    if !issues.is_empty() {
-        return Err(issues);
-    }
-    let lowered = lower(set, harness, bindings, state_dir)?;
+    let ops =
+        operator(harness).ok_or_else(|| vec![format!("unknown harness target {harness:?}")])?;
+    bundle_with(ops, set, bindings, state_dir)
+}
+
+pub fn bundle_with(
+    ops: &dyn HookOps,
+    set: &str,
+    bindings: &[Binding],
+    state_dir: &str,
+) -> Result<install::Bundle, Vec<String>> {
+    let lowered = lower(set, ops, bindings, state_dir)?;
     Ok(install::Bundle {
         name: set.to_owned(),
-        targets: vec![harness.to_owned()],
+        targets: vec![ops.descriptor().id.to_owned()],
         hooks: lowered.decls,
         artifacts: lowered.artifacts,
     })
@@ -1683,6 +1651,7 @@ fn http_reaction(
 }
 
 fn perform_reaction(
+    ops: &dyn HookOps,
     spec: &Spec,
     payload: &Value,
     idempotency: &str,
@@ -1698,7 +1667,7 @@ fn perform_reaction(
         Reaction::Prompt { text } => {
             let mut rsp = crate::eval::Response::default();
             rsp.contexts.push(text.clone());
-            match crate::emit::emit(&spec.harness, spec.binding.event.into(), &rsp) {
+            match ops.encode(spec.binding.event.into(), &rsp) {
                 Ok(contract) => (contract, Dispatch::Confirmed),
                 Err(refused) => {
                     for r in refused {
@@ -1730,296 +1699,37 @@ fn perform_reaction(
     }
 }
 
-/// What a produced contract may carry, bounded by the binding's declared
-/// intent. An enforcement binding gets the full contract; a rewrite keeps
-/// the patch channel; an observation strips every decision, suspension
-/// and rewrite slot so a Notify/Inject binding can never deliver a
-/// permission verdict or an input rewrite the host never asked it for.
-fn bound_contract(intent: HookIntent, contract: &mut Value) {
-    if intent == HookIntent::Enforce {
-        return;
-    }
-    let Some(map) = contract.as_object_mut() else {
-        return;
-    };
-    // Decision and suspension vocabulary — observation may not speak it.
-    for key in [
-        "decision",
-        "continue",
-        "terminationBehavior",
-        "resume",
-        "validator",
-        "forwards",
-        "systemMessage",
-    ] {
-        map.remove(key);
-    }
-    if intent != HookIntent::Rewrite {
-        for key in ["overwrite", "updatedInput"] {
-            map.remove(key);
-        }
-    }
-    if let Some(hso) = map
-        .get_mut("hookSpecificOutput")
-        .and_then(Value::as_object_mut)
-    {
-        for key in [
-            "permissionDecision",
-            "permissionDecisionReason",
-            // The nested PermissionRequest verdict object — a Notify
-            // binding must not smuggle an allow/deny through it either.
-            "decision",
-            "resume",
-            "validator",
-            "forwards",
-        ] {
-            hso.remove(key);
-        }
-        if intent != HookIntent::Rewrite {
-            hso.remove("updatedInput");
-        }
-    }
-}
-
-/// Events carrying a pending action the host can hold for review — the
-/// only surface where the generic dialect's `permissionDecision` slot has
-/// a native channel. It is the same set `emit` lets a `forward` lower
-/// onto: a review verdict on any other event is a contract the host
-/// does not read. `PermissionRequest` is absent on purpose — its native
-/// verdict is `hookSpecificOutput.decision.behavior`, a different channel
-/// the classification arms below handle separately.
-fn permission_shaped(event: HookEvent) -> bool {
-    matches!(
-        event,
-        HookEvent::PreToolUse | HookEvent::PreShellExec | HookEvent::PreMcpExec
-    )
-}
-
-/// The native PermissionRequest verdict `hookSpecificOutput.decision`
-/// carries — `behavior` answers the pending permission question with
-/// `allow` or `deny`; the event reads neither the top-level `decision`
-/// member nor the `permissionDecision` slot other permission-shaped
-/// events consult.
-fn permission_request_decision(contract: &Value) -> Option<&Map<String, Value>> {
-    contract
-        .get("hookSpecificOutput")
-        .and_then(Value::as_object)
-        .and_then(|hso| hso.get("decision"))
-        .and_then(Value::as_object)
-}
-
-/// Whether a produced contract actually establishes a decision the
-/// selected harness can act on for the bound event — not merely whether
-/// some member looks decision-shaped. The accepted vocabulary is per
-/// wire-contract family *and* bound event, taken from the same
-/// capability table `emit` lowers through: the generic (claude)
-/// dialect's `decision` verdicts and its `permissionDecision` review
-/// slot (which exists only where a pending action does), cursor's
-/// `continue` flag, antigravity's closed per-event domains. A decision
-/// member whose *value* the host does not consult for this event — a
-/// made-up verdict string, an `{}` answer, a Stop-shaped verdict on
-/// PreToolUse — establishes nothing; an applicable enforcement binding
-/// then owes the host a denial, not an abstention.
-fn establishes_decision(harness: &str, event: HookEvent, contract: &Value) -> bool {
-    let Some(map) = contract.as_object() else {
-        return false;
-    };
-    let family = crate::caps::capabilities(harness)
-        .map(|c| c.family)
-        .unwrap_or_default();
-    match family {
-        "cursor" => map.get("continue").is_some_and(Value::is_boolean),
-        // Antigravity's domain is closed *and* per-event: PreToolUse
-        // reads {allow, deny}, Stop reads {continue, stop}, and
-        // PostInvocation's held verdict rides `terminationBehavior`.
-        // Every other event documents no decision channel at all.
-        "antigravity" => match event {
-            HookEvent::PreToolUse => matches!(
-                map.get("decision").and_then(Value::as_str),
-                Some("allow" | "deny")
-            ),
-            HookEvent::Stop => matches!(
-                map.get("decision").and_then(Value::as_str),
-                Some("continue" | "stop")
-            ),
-            HookEvent::PostAgentResponse => {
-                map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
-            }
-            _ => false,
-        },
-        _ => {
-            if event == HookEvent::PermissionRequest {
-                // The event's own verdict channel exists only where the
-                // matrix records it: a `behavior` member on a host
-                // without the channel — or on an observation-only event
-                // like kimi's — establishes nothing the host applies.
-                // An absent entry means the host lowers PermissionRequest
-                // onto its generic `decision` slot, checked below.
-                return match crate::caps::capabilities(harness)
-                    .map(|c| c.verdict_support(event.into()))
-                    .unwrap_or(crate::Support::Unknown)
-                {
-                    crate::Support::Supported => {
-                        permission_request_decision(contract).is_some_and(|d| {
-                            matches!(
-                                d.get("behavior").and_then(Value::as_str),
-                                Some("allow" | "deny")
-                            )
-                        })
-                    }
-                    crate::Support::Unsupported => false,
-                    _ => {
-                        matches!(
-                            map.get("decision").and_then(Value::as_str),
-                            Some("block" | "deny" | "approve" | "allow" | "defer" | "ask")
-                        ) || map.get("continue").is_some_and(Value::is_boolean)
-                    }
-                };
-            }
-            matches!(
-                map.get("decision").and_then(Value::as_str),
-                Some(
-                    "block"
-                        | "deny"
-                        | "approve"
-                        | "allow"
-                        | "defer"
-                        | "ask"
-                        | "forward"
-                        | "escalate"
-                )
-            ) || map.get("continue").is_some_and(Value::is_boolean)
-                || (permission_shaped(event)
-                    && map
-                        .get("hookSpecificOutput")
-                        .and_then(Value::as_object)
-                        .is_some_and(|hso| {
-                            matches!(
-                                hso.get("permissionDecision").and_then(Value::as_str),
-                                Some("allow" | "deny" | "ask")
-                            )
-                        }))
-        }
-    }
-}
-
-/// Whether the contract's decision is a host-observable denial for the
-/// bound event, per the same family vocabulary — the verdict a held
-/// token records so a later guarded delivery can replay the applicable
-/// outcome.
-fn contract_denies(harness: &str, event: HookEvent, contract: &Value) -> bool {
-    let Some(map) = contract.as_object() else {
-        return false;
-    };
-    let family = crate::caps::capabilities(harness)
-        .map(|c| c.family)
-        .unwrap_or_default();
-    let top = map.get("decision").and_then(Value::as_str);
-    match family {
-        "cursor" => map.get("continue") == Some(&Value::Bool(false)),
-        "antigravity" => match event {
-            HookEvent::PreToolUse => top == Some("deny"),
-            // Block lowers to `continue` on Stop — the held verdict
-            // refuses the pending transition.
-            HookEvent::Stop => top == Some("continue"),
-            HookEvent::PostAgentResponse => {
-                map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
-            }
-            _ => false,
-        },
-        _ => {
-            if event == HookEvent::PermissionRequest {
-                // Same channel boundary as `establishes_decision`: a
-                // `behavior: deny` on a host that never reads it cannot
-                // be counted as a delivered veto.
-                return match crate::caps::capabilities(harness)
-                    .map(|c| c.verdict_support(event.into()))
-                    .unwrap_or(crate::Support::Unknown)
-                {
-                    crate::Support::Supported => {
-                        permission_request_decision(contract)
-                            .and_then(|d| d.get("behavior"))
-                            .and_then(Value::as_str)
-                            == Some("deny")
-                    }
-                    crate::Support::Unsupported => false,
-                    _ => {
-                        matches!(top, Some("block") | Some("deny"))
-                            || map.get("continue") == Some(&Value::Bool(false))
-                    }
-                };
-            }
-            matches!(top, Some("block") | Some("deny"))
-                || map.get("continue") == Some(&Value::Bool(false))
-                || (permission_shaped(event)
-                    && map
-                        .get("hookSpecificOutput")
-                        .and_then(Value::as_object)
-                        .and_then(|hso| hso.get("permissionDecision"))
-                        .and_then(Value::as_str)
-                        == Some("deny"))
-        }
-    }
-}
-
-/// The verdict label a confirmed dispatch leaves on its token: `deny`
-/// when the delivered contract vetoes, `escalate` when it defers or
-/// forwards for review (a guarded replay cannot reproduce a review, so
-/// it denies rather than abstaining), `pass` otherwise. A bare legacy
-/// `confirmed` line carries no verdict and reads as unresolved.
-fn contract_verdict(harness: &str, event: HookEvent, contract: &Value) -> &'static str {
-    if contract_denies(harness, event, contract) {
-        return "deny";
-    }
-    let escalated = match contract.get("decision").and_then(Value::as_str) {
-        Some("ask") => permission_shaped(event),
-        Some(d) => matches!(d, "defer" | "forward" | "escalate"),
-        None => false,
-    } || (permission_shaped(event)
-        && contract
-            .get("hookSpecificOutput")
-            .and_then(Value::as_object)
-            .and_then(|hso| hso.get("permissionDecision"))
-            .and_then(Value::as_str)
-            == Some("ask"));
-    if escalated {
-        "escalate"
-    } else {
-        "pass"
-    }
-}
-
 /// Whether this harness's contract can spell a host-observable denial on
 /// `event` — an Enforce binding installed where the denial cannot emit
 /// would abstain on every unresolved outcome, which is a silent pass.
 /// The check is the same emission path a fire-time denial takes: a
 /// `Block` response lowered through `emit`, then read back against the
 /// family vocabulary.
-fn deny_possible(harness: &str, event: HookEvent) -> bool {
+fn deny_possible(ops: &dyn HookOps, event: HookEvent) -> bool {
     let rsp = crate::eval::Response {
         decision: crate::eval::Decision::Block,
         ..Default::default()
     };
-    crate::emit::emit(harness, event.into(), &rsp)
-        .is_ok_and(|contract| establishes_decision(harness, event, &contract))
+    ops.encode(event.into(), &rsp)
+        .is_ok_and(|contract| ops.establishes_decision(event, &contract))
 }
 
 /// Whether a Prompt reaction can reach the host on this event — the same
 /// emission path `perform_reaction` takes, probed at declaration time so
 /// planning never adapts a binding that fails on every delivery.
-fn prompt_deliverable(harness: &str, event: HookEvent) -> bool {
+fn prompt_deliverable(ops: &dyn HookOps, event: HookEvent) -> bool {
     let rsp = crate::eval::Response {
         contexts: vec!["ahe-deliverability-probe".to_owned()],
         ..Default::default()
     };
-    crate::emit::emit(harness, event.into(), &rsp).is_ok()
+    ops.encode(event.into(), &rsp).is_ok()
 }
 
 /// The harness-native denial for an enforcement binding that could not
 /// produce a valid decision — an applicable Enforce hook can no longer
 /// abstain by default. Where the surface cannot spell a denial the
 /// contract stays `{}` and the diagnostics say why.
-fn deny_contract(spec: &Spec, diagnostics: &mut Vec<String>) -> Value {
+fn deny_contract(ops: &dyn HookOps, spec: &Spec, diagnostics: &mut Vec<String>) -> Value {
     let rsp = crate::eval::Response {
         decision: crate::eval::Decision::Block,
         reasons: vec![format!(
@@ -2028,7 +1738,7 @@ fn deny_contract(spec: &Spec, diagnostics: &mut Vec<String>) -> Value {
         )],
         ..Default::default()
     };
-    match crate::emit::emit(&spec.harness, spec.binding.event.into(), &rsp) {
+    match ops.encode(spec.binding.event.into(), &rsp) {
         Ok(contract) => contract,
         Err(refused) => {
             for r in refused {
@@ -2054,6 +1764,46 @@ fn deny_contract(spec: &Spec, diagnostics: &mut Vec<String>) -> Value {
 /// `state_dir` overrides the directory recorded in the spec; either way a
 /// leading `~`/`$HOME` expands against the firing user's home.
 pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>) -> FireOutcome {
+    let Some(ops) = operator(&spec.harness) else {
+        return FireOutcome {
+            fired: false,
+            skipped: None,
+            contract: json!({}),
+            diagnostics: vec!["unknown hook operator".into()],
+        };
+    };
+    fire_with(ops, spec, payload, session, state_dir)
+}
+
+pub fn fire_with(
+    ops: &dyn HookOps,
+    spec: &Spec,
+    payload: &Value,
+    session: &str,
+    state_dir: Option<&str>,
+) -> FireOutcome {
+    let reject = |reason: &str| {
+        let mut diagnostics = vec![reason.to_string()];
+        let contract = if intent_of(&spec.binding) == HookIntent::Enforce {
+            deny_contract(ops, spec, &mut diagnostics)
+        } else {
+            json!({})
+        };
+        FireOutcome {
+            fired: false,
+            skipped: None,
+            contract,
+            diagnostics,
+        }
+    };
+    if spec.harness != ops.descriptor().id || spec.schema != SPEC_SCHEMA {
+        return reject("binding does not match the hook operator");
+    }
+    let normalized = match ops.normalize(spec.binding.event, payload) {
+        Ok(normalized) => normalized,
+        Err(reason) => return reject(reason),
+    };
+    let payload = &normalized;
     let state_dir = expand_home(state_dir.unwrap_or(&spec.state_dir));
     let state_dir = state_dir.as_path();
     let mut diagnostics = Vec::new();
@@ -2111,7 +1861,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                 return FireOutcome {
                     fired: false,
                     skipped: Some(Skip::ConditionFalse),
-                    contract: deny_contract(spec, &mut diagnostics),
+                    contract: deny_contract(ops, spec, &mut diagnostics),
                     diagnostics,
                 };
             }
@@ -2137,7 +1887,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                     return FireOutcome {
                         fired: false,
                         skipped: Some(Skip::Unclaimable),
-                        contract: deny_contract(spec, &mut diagnostics),
+                        contract: deny_contract(ops, spec, &mut diagnostics),
                         diagnostics,
                     };
                 }
@@ -2164,7 +1914,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                 return FireOutcome {
                     fired: false,
                     skipped: Some(Skip::Unclaimable),
-                    contract: deny_contract(spec, &mut diagnostics),
+                    contract: deny_contract(ops, spec, &mut diagnostics),
                     diagnostics,
                 };
             }
@@ -2186,7 +1936,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                 return FireOutcome {
                     fired: false,
                     skipped: Some(Skip::Guarded),
-                    contract: deny_contract(spec, &mut diagnostics),
+                    contract: deny_contract(ops, spec, &mut diagnostics),
                     diagnostics,
                 };
             }
@@ -2203,7 +1953,8 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         spec,
     );
 
-    let (mut contract, dispatch) = perform_reaction(spec, payload, &idempotency, &mut diagnostics);
+    let (mut contract, dispatch) =
+        perform_reaction(ops, spec, payload, &idempotency, &mut diagnostics);
     match (intent_of(&spec.binding), dispatch) {
         // An enforcement binding that could not produce a valid decision
         // delivers the host's denial — abstaining would let the action
@@ -2211,11 +1962,11 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         // a decision the host honors: an empty or decisionless contract
         // abstains too.
         (HookIntent::Enforce, Dispatch::Confirmed)
-            if establishes_decision(&spec.harness, spec.binding.event, &contract) => {}
-        (HookIntent::Enforce, _) => contract = deny_contract(spec, &mut diagnostics),
+            if ops.establishes_decision(spec.binding.event, &contract) => {}
+        (HookIntent::Enforce, _) => contract = deny_contract(ops, spec, &mut diagnostics),
         // An observation or rewrite binding speaks only its own channel,
         // whatever the helper printed.
-        (intent, _) => bound_contract(intent, &mut contract),
+        (intent, _) => ops.bound_contract(intent, &mut contract),
     }
 
     match dispatch {
@@ -2294,7 +2045,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                         );
                         return;
                     }
-                    let verdict = contract_verdict(&spec.harness, spec.binding.event, &contract);
+                    let verdict = ops.contract_verdict(spec.binding.event, &contract);
                     if let Err(e) = std::fs::OpenOptions::new()
                         .append(true)
                         .open(path)
@@ -2552,6 +2303,7 @@ fn has_live_claim(_dir: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::install::harnesses;
+    use a4aa::hooks::native_key;
 
     fn binding(name: &str, event: HookEvent, reaction: Reaction) -> Binding {
         Binding {
@@ -3563,18 +3315,16 @@ mod tests {
             block["hookSpecificOutput"]["decision"]["behavior"],
             Value::from("deny")
         );
-        assert!(establishes_decision(
-            "claude",
-            HookEvent::PermissionRequest,
-            &block
-        ));
-        assert!(contract_denies(
-            "claude",
-            HookEvent::PermissionRequest,
-            &block
-        ));
+        assert!(operator("claude")
+            .unwrap()
+            .establishes_decision(HookEvent::PermissionRequest, &block));
+        assert!(operator("claude")
+            .unwrap()
+            .denies(HookEvent::PermissionRequest, &block));
         assert_eq!(
-            contract_verdict("claude", HookEvent::PermissionRequest, &block),
+            operator("claude")
+                .unwrap()
+                .contract_verdict(HookEvent::PermissionRequest, &block),
             "deny"
         );
         // The other permission-shaped events' contract establishes and
@@ -3583,25 +3333,21 @@ mod tests {
             "decision": "block",
             "hookSpecificOutput": {"permissionDecision": "deny"}
         });
-        assert!(!establishes_decision(
-            "claude",
-            HookEvent::PermissionRequest,
-            &foreign
-        ));
-        assert!(!contract_denies(
-            "claude",
-            HookEvent::PermissionRequest,
-            &foreign
-        ));
+        assert!(!operator("claude")
+            .unwrap()
+            .establishes_decision(HookEvent::PermissionRequest, &foreign));
+        assert!(!operator("claude")
+            .unwrap()
+            .denies(HookEvent::PermissionRequest, &foreign));
         // An allow behavior passes.
         let allow = json!({"hookSpecificOutput": {"decision": {"behavior": "allow"}}});
-        assert!(establishes_decision(
-            "claude",
-            HookEvent::PermissionRequest,
-            &allow
-        ));
+        assert!(operator("claude")
+            .unwrap()
+            .establishes_decision(HookEvent::PermissionRequest, &allow));
         assert_eq!(
-            contract_verdict("claude", HookEvent::PermissionRequest, &allow),
+            operator("claude")
+                .unwrap()
+                .contract_verdict(HookEvent::PermissionRequest, &allow),
             "pass"
         );
     }

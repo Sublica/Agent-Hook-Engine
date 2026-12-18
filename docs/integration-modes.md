@@ -11,8 +11,10 @@ AHE separates three distinct contracts:
 - **Installation** — a hook *command* (`ahe::install::HookDecl`, kebab-case
   `install::HookEvent` across the 19-point lifecycle union) is lowered by
   `install::adapt` for a harness's hook store (`install::HookSurface`,
-  catalogued in `install::harnesses`). The plan contains user-home-relative
-  config or extension artifacts and a support report.
+  declared by A4AA's native hook operators and catalogued in
+  `install::harnesses`, a re-export of `a4aa::hooks::harnesses`). The plan
+  contains user-home-relative config or extension artifacts and a support
+  report.
 - **Lifecycle bindings** — `ahe::lifecycle` pairs any union event with a
   caller `Reaction` (`command`, `prompt`, `rpc`, `http`), an idempotent `Guard`,
   and an optional incremental `condition`, lowering via `lifecycle::plan` into
@@ -28,7 +30,7 @@ pushdown coverage and degradation fallbacks.
 
 ```toml
 [dependencies]
-ahe = "0.1"
+ahe = "0.2"
 ```
 
 The [SDK example](../crates/ahe/examples/sdk.rs) is a complete runnable
@@ -45,10 +47,12 @@ Installation planning returns data without writing a harness configuration;
 the artifacts. It is selective (unrelated host hooks, config keys and JSONC
 comments survive), idempotent (a second apply changes no bytes), and
 transactional (a later artifact failure restores every file already written
-by that call). AHE owns the declarations and installation catalog consumed by
-A4AA; A4AA retains session driving and callbacks. The host either writes the
-returned artifacts itself or delegates to `apply_plan`, then applies the
-harness's capabilities.
+by that call). A4AA owns the per-harness native hook operators (`HookOps`:
+surface, capabilities, storage descriptors) and AHE owns the installation
+transactions, lifecycle domain and verdicts layered on them; the `*_with`
+entry points accept any `HookOps` operator, and A4AA retains session driving
+and callbacks. The host either writes the returned artifacts itself or
+delegates to `apply_plan`, then applies the harness's capabilities.
 
 For a capability *package* spanning several harnesses, `install::Bundle`
 declares one named hook set plus its target catalog names
@@ -172,9 +176,10 @@ contract or `--verdict`.
 
 ### A4AA handoff
 
-A4AA installs the hook command returned by `ahe::install` and invokes
-`ahe run` per event. It should forward the harness contract to the host and
-read the verdict for its own accounting:
+A host driving the agent through A4AA installs the hook command returned by
+`ahe::install` through A4AA's native hook operator and invokes `ahe run` per
+event. It should forward the harness contract to the host and read the
+verdict for its own accounting:
 
 ```sh
 ahe run --program guard.json --harness claude --event pre_tool_use \

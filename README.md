@@ -4,7 +4,7 @@ Portable agent lifecycle hook runtime and DSL (`ahe`) that compiles one hook def
 
 The DSL defines a **superset** of harness hook primitives, maps each rule onto what the target harness natively supports, and surfaces the resulting per-harness capability matrix cleanly. Complete grammar, typing rules, big-step semantics, and proofs live in [`docs/dsl-design.md`](docs/dsl-design.md).
 
-Consume AHE directly as a Rust crate (`ahe`) or per-event CLI (`ahe run` / `ahe fire`), or pair it with `a4aa` (`a4aa::hooks`) for host installation and `--verdict` integration. See [docs/integration-modes.md](docs/integration-modes.md) for embedding details, transactional `install::apply_plan` / `Bundle` management, and fail-open/fail-closed execution.
+Consume AHE directly as a Rust crate (`ahe`) or per-event CLI (`ahe run` / `ahe fire`), or pair it with `a4aa`: A4AA owns the per-harness native hook operators (`a4aa::hooks::HookOps`, surfaces, capabilities and store catalog), and AHE consumes those operators for installation planning, lifecycle pushdown and `--verdict` integration. See [docs/integration-modes.md](docs/integration-modes.md) for embedding details, transactional `install::apply_plan` / `Bundle` management, and fail-open/fail-closed execution.
 
 ## Crate layout
 
@@ -24,10 +24,15 @@ One `ahe` crate contains the shared library modules and the CLI:
   `decision`/`reason`/`overwrite`, PostToolUse → `{}` only,
   PreInvocation/PostInvocation → `injectSteps[].ephemeralMessage` +
   `terminationBehavior`, Stop → `decision`), failing closed on
-  Unsupported/Unknown action kinds
+  Unsupported/Unknown action kinds. A4AA owns this host-contract lowering
+  through its per-harness `HookOps` operator; AHE re-exports
+  `a4aa::hooks::runtime::emit`
 - `caps` — the probed per-harness capability matrix, including the
   `ScopeCaps` fine-grained-interception declaration (which scope
-  dimensions — tool name, argument payloads — each harness can evaluate)
+  dimensions — tool name, argument payloads — each harness can evaluate).
+  The matrix is declared by the A4AA `HookOps` operator (`ops.capabilities()`,
+  re-exported from `a4aa::hooks::runtime::caps`); `caps::capabilities(harness)`
+  resolves the operator by harness id
 - `scope` — caller-mounted declarative scope constraints: rules conjoin
   tool/path/argument predicates to a four-family verdict
   (`allow`/`deny`/`defer`/`forward`), each with an optional
@@ -36,12 +41,16 @@ One `ahe` crate contains the shared library modules and the CLI:
   mechanism, no built-in policy
 - `freshness` — the reviewed upstream hook-key sheet (native event keys,
   payload fields, renames) plus the drift audit that pins `caps` and
-  `install` to it
+  `install` to it (re-exported from `a4aa::hooks::runtime::freshness`)
 - `install` — hook *installation*, a contract separate from the runtime
   DSL: kebab-case `install::HookDecl`/`install::HookSurface` declarations
   lowered by `install::adapt` into user-home-relative artifacts and a
-  support report; per-harness store descriptors live in
-  `install::harnesses`. `install::apply_plan` optionally writes a plan
+  support report. A4AA's per-harness `HookOps` operators and store
+  descriptors (`a4aa::hooks::harnesses`, re-exported as
+  `install::harnesses`) are the native authority; `*_with` entry points
+  (`install_bundle_with`, `bundle_conflicts_with`, `uninstall_bundle_with`,
+  `lifecycle::capabilities_with`, `lifecycle::plan_with`) accept any
+  `HookOps` implementation. `install::apply_plan` optionally writes a plan
   transactionally: it is idempotent, adds only AHE's hook entries (keeping
   unrelated hooks and JSONC comments), and rolls back already-written files
   if a later artifact fails. `install::Bundle` packages one named hook set

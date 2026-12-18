@@ -8,7 +8,6 @@
 
 use crate::model::{Compiled, Expr, Patterns, Step};
 use crate::HookEvent;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -65,38 +64,7 @@ pub enum StateOp {
     },
 }
 
-/// The session key a payload carries — hosts spell it differently, so the
-/// known spellings and their nested-object fallbacks coalesce here. Shared
-/// by `ahe run` and `ahe fire`: both persist state under the same key.
-pub fn session_key(p: &Value) -> String {
-    [
-        "session_id",
-        "sessionId",
-        "conversation_id",
-        "conversationId",
-        "thread_id",
-        "threadId",
-        "chat_id",
-        "chatId",
-        "id",
-    ]
-    .iter()
-    .find_map(|k| p.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()))
-    .map(str::to_string)
-    .or_else(|| {
-        ["session", "conversation", "thread", "chat"]
-            .iter()
-            .find_map(|k| {
-                p.get(k).and_then(|sub| {
-                    sub.get("id")
-                        .or_else(|| sub.get("session_id"))
-                        .and_then(Value::as_str)
-                })
-            })
-            .map(str::to_string)
-    })
-    .unwrap_or_else(|| "default".into())
-}
+pub use a4aa::hooks::session_key;
 
 /// FNV-1a over 128 bits — the digest that keeps a bounded encoded name
 /// unique for an identifier too long to carry in one filename component.
@@ -609,101 +577,7 @@ pub(crate) fn try_lock_named(dir: &std::path::Path, name: &str) -> LockAttempt {
     }
 }
 
-/// Join order is significant: `Block` outranks `Forward`, which outranks
-/// `Defer`, which outranks `Approve`. Deny stays absorbing; an external
-/// escalation outranks a local suspension because the validator can still
-/// deny, and either non-final verdict outranks an explicit permit.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Decision {
-    #[default]
-    None,
-    Approve,
-    /// Suspend the pending action; resume payloads ride [`Response::defers`].
-    Defer,
-    /// Escalate to an external validator; targets ride [`Response::forwards`].
-    Forward,
-    Block,
-}
-
-/// One external-validator escalation — a `forward` ruling's target. The
-/// validator string is opaque to AHE (a command, URI or service name);
-/// `context` is the caller's payload handed to that validator verbatim.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ForwardTarget {
-    pub validator: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<Value>,
-}
-
-/// The response monoid `(Rsp, ⊕, ∅)` — merge is associative, `∅` the
-/// identity, and `Block` absorbing in `decision` (spec Lemma 1–2).
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Response {
-    pub decision: Decision,
-    pub reasons: Vec<String>,
-    pub contexts: Vec<String>,
-    /// `rewrite` patches, shallow-merged in step order.
-    pub patch: Map<String, Value>,
-    pub spawns: Vec<Vec<String>>,
-    pub followups: Vec<String>,
-    /// (sink, record) intents — the host shim appends the JSONL lines.
-    pub journal: Vec<(String, Map<String, Value>)>,
-    /// Ill-typed evaluations and failed `run` children — observable, never
-    /// silently swallowed. A well-typed program produces none (Theorem 2).
-    pub violations: Vec<String>,
-    /// Host-facing user messages (`systemMessage` family).
-    pub system: Vec<String>,
-    /// Opaque host-resume payloads contributed by `defer` rulings, in step
-    /// order. The engine carries them verbatim; the host interprets them on
-    /// resumption. A payload stays recorded even when a stronger verdict
-    /// outranks the defer that produced it.
-    pub defers: Vec<Value>,
-    /// External-validator escalations contributed by `forward` rulings, in
-    /// step order — returned intents, like spawns: the host dispatches them.
-    pub forwards: Vec<ForwardTarget>,
-    /// Raw stdout JSON of a `run` child — transient carrier for `capture`
-    /// mode; not part of the monoid (merge ignores it).
-    pub captured: Option<Value>,
-    /// The invocation's wall-clock budget expired before the fold completed.
-    /// A timed-out response is not authoritative: the CLI emits fail-open
-    /// `{}`, commits no state and performs no returned effects. Merge keeps
-    /// the flag once any branch has set it.
-    pub timed_out: bool,
-}
-
-impl Response {
-    /// `⊕` — append in order; `decision` joins by `max` (Block > Approve).
-    pub fn merge(mut self, o: Response) -> Response {
-        self.decision = self.decision.max(o.decision);
-        self.reasons.extend(o.reasons);
-        self.contexts.extend(o.contexts);
-        self.patch.extend(o.patch);
-        self.spawns.extend(o.spawns);
-        self.followups.extend(o.followups);
-        self.journal.extend(o.journal);
-        self.violations.extend(o.violations);
-        self.system.extend(o.system);
-        self.defers.extend(o.defers);
-        self.forwards.extend(o.forwards);
-        self.timed_out |= o.timed_out;
-        self
-    }
-}
-
-impl Decision {
-    /// The host-neutral spelling used by the verdict document. The DSL's
-    /// explicit allow is `approve` (matching the wire field), not `allow`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Decision::None => "none",
-            Decision::Approve => "approve",
-            Decision::Defer => "defer",
-            Decision::Forward => "forward",
-            Decision::Block => "block",
-        }
-    }
-}
+pub use a4aa::hooks::runtime::{Decision, ForwardTarget, Response};
 
 /// JSON truthiness: `null` and `false` are false; everything else true.
 pub(crate) fn truthy(v: &Value) -> bool {

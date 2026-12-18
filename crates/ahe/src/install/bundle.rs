@@ -27,8 +27,8 @@ use super::apply::{
     Applied, PreparedTarget, WriteStage,
 };
 use super::{
-    adapt, harnesses, scope_relative, Artifact, HookDecl, HookSurface, InstallationPlan,
-    SupportEntry, WriteMode, LEDGER_DIR, PENDING_DIR,
+    scope_relative, Artifact, HookDecl, HookOps, InstallationPlan, SupportEntry, WriteMode,
+    LEDGER_DIR, PENDING_DIR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -48,7 +48,7 @@ const LEDGER_SCHEMA: &str = "ahe.bundle.v1";
 pub struct Bundle {
     /// Bundle identity — the ledger name and the conflict-report key.
     pub name: String,
-    /// Harness catalog names ([`harnesses::named`]); the same hooks are
+    /// Harness catalog names ([`a4aa::hooks::operator`]); the same hooks are
     /// adapted onto every target's surface.
     pub targets: Vec<String>,
     /// Capability declarations shared by every target.
@@ -75,9 +75,25 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+fn installed_ops() -> Vec<&'static dyn HookOps> {
+    a4aa::hooks::operators().collect()
+}
+
+fn resolve<'a>(operators: &[&'a dyn HookOps], target: &str) -> Option<&'a dyn HookOps> {
+    let mut matches = operators
+        .iter()
+        .copied()
+        .filter(|ops| ops.descriptor().id == target);
+    let op = matches.next()?;
+    matches.next().is_none().then_some(op)
+}
+
 impl Bundle {
     /// Every manifest issue, in one pass — an empty list is a valid bundle.
     pub fn validate(&self) -> Vec<String> {
+        self.validate_with(&installed_ops())
+    }
+    pub fn validate_with(&self, operators: &[&dyn HookOps]) -> Vec<String> {
         let mut issues = Vec::new();
         if !valid_name(&self.name) {
             issues.push(format!(
@@ -92,7 +108,7 @@ impl Bundle {
         for target in &self.targets {
             if !targets.insert(target.as_str()) {
                 issues.push(format!("duplicate harness target {target:?}"));
-            } else if harnesses::named(target).is_none() {
+            } else if resolve(operators, target).is_none() {
                 issues.push(format!("unknown harness target {target:?}"));
             }
         }
@@ -132,14 +148,24 @@ impl Bundle {
     /// and support entries are prefixed with the harness name so the
     /// cross-harness capability report stays attributable.
     pub fn plan(&self) -> Result<InstallationPlan, Vec<String>> {
-        let issues = self.validate();
+        self.plan_with(&installed_ops())
+    }
+    pub fn plan_with(&self, operators: &[&dyn HookOps]) -> Result<InstallationPlan, Vec<String>> {
+        let issues = self.validate_with(operators);
         if !issues.is_empty() {
             return Err(issues);
         }
         let mut plan = InstallationPlan::default();
         for target in &self.targets {
-            let harness = harnesses::named(target).expect("validated target");
-            let sub = adapt(&harness.surface, &self.hooks);
+            let op = resolve(operators, target).expect("validated target");
+            let sub = op.lower(&self.hooks);
+            if sub
+                .artifacts
+                .iter()
+                .any(|a| op.destination(&a.path).as_ref() != Some(&a.mode))
+            {
+                return Err(vec![format!("invalid operator destination for {target}")]);
+            }
             plan.artifacts.extend(sub.artifacts);
             plan.report
                 .extend(sub.report.into_iter().map(|entry| SupportEntry {
@@ -234,10 +260,18 @@ impl fmt::Display for BundleConflict {
 /// Conflicts installing `bundle` under `root` would hit — computed against
 /// the current files and every installed bundle's ledger, without writing.
 pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConflict>, Vec<String>> {
-    let plan = bundle.plan()?;
-    let mut ledgers =
-        load_ledgers(root).map_err(|error| vec![format!("cannot read bundle ledgers: {error}")])?;
-    let mut pending = load_pending_records(root)
+    bundle_conflicts_with(root, bundle, &installed_ops())
+}
+
+pub fn bundle_conflicts_with(
+    root: &Path,
+    bundle: &Bundle,
+    operators: &[&dyn HookOps],
+) -> Result<Vec<BundleConflict>, Vec<String>> {
+    let plan = bundle.plan_with(operators)?;
+    let mut ledgers = load_ledgers(operators, root)
+        .map_err(|error| vec![format!("cannot read bundle ledgers: {error}")])?;
+    let mut pending = load_pending_records(operators, root)
         .map_err(|error| vec![format!("cannot read pending bundle records: {error}")])?;
     // The same-name records the install reads directly must show in the
     // preview too. The scans drop a record custody or provenance cannot
@@ -248,7 +282,7 @@ pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConfli
     // same blocker the install enforces; a proven one speaks for
     // reinstall detection and conflicts like a scanned record does.
     let mut committed_refusal = None;
-    match committed_record(root, &bundle.name)
+    match committed_record(operators, root, &bundle.name)
         .map_err(|error| vec![format!("cannot read bundle ledgers: {error}")])?
     {
         CommittedRecord::Refused(message) => committed_refusal = Some(message),
@@ -261,7 +295,7 @@ pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConfli
         CommittedRecord::Missing => {}
     }
     let mut pending_refusal = None;
-    match pending_record_gate(root, &bundle.name)
+    match pending_record_gate(operators, root, &bundle.name)
         .map_err(|error| vec![format!("cannot read pending bundle records: {error}")])?
     {
         PendingRecord::Refused(_, message) => pending_refusal = Some(message),
@@ -744,7 +778,7 @@ impl Ledger {
     /// uninstall verifies this before a single mutation so a modified or
     /// substituted record cannot aim a restore, rewrite or delete at a
     /// file the bundle system never touches.
-    fn verify(&self, name: &str) -> Result<(), String> {
+    fn verify(&self, name: &str, operators: &[&dyn HookOps]) -> Result<(), String> {
         if self.name != name {
             return Err(format!(
                 "ledger claims bundle {:?}, not {name:?}",
@@ -753,7 +787,7 @@ impl Ledger {
         }
         for artifact in &self.artifacts {
             let relative = Path::new(&artifact.path);
-            if system_destination(relative, &artifact.mode) {
+            if system_destination(operators, relative, &artifact.mode) {
                 continue;
             }
             let authorized = match &self.extras {
@@ -774,7 +808,7 @@ impl Ledger {
                         && !relative.starts_with(LEDGER_DIR)
                         && !relative.starts_with(PENDING_DIR)
                         && !relative.starts_with(super::ENGINE_NAMESPACE)
-                        && !catalog_destination(relative)
+                        && !catalog_destination(operators, relative)
                 }
             };
             if !authorized {
@@ -795,7 +829,7 @@ impl Ledger {
 /// on plans, re-applied to the untrusted record. Caller-declared extras
 /// are not authorized here; [`Ledger::verify`] re-authorizes them against
 /// the recorded manifest extras instead.
-fn system_destination(relative: &Path, mode: &WriteMode) -> bool {
+fn system_destination(operators: &[&dyn HookOps], relative: &Path, mode: &WriteMode) -> bool {
     let Some(raw) = relative.to_str() else {
         return false;
     };
@@ -807,62 +841,16 @@ fn system_destination(relative: &Path, mode: &WriteMode) -> bool {
         return matches!(mode, WriteMode::Create)
             && relative.starts_with(crate::lifecycle::SPEC_DIR);
     }
-    for harness_name in harnesses::NAMES {
-        let Some(harness) = harnesses::named(harness_name) else {
-            continue;
-        };
-        match &harness.surface {
-            HookSurface::Claude { file, at, .. } if relative == Path::new(file) => {
-                return matches!(mode, WriteMode::JsonMerge { at: recorded } if recorded == at);
-            }
-            HookSurface::NamedBundle { file, .. } | HookSurface::Flat { file, .. }
-                if relative == Path::new(file) =>
-            {
-                return matches!(mode, WriteMode::JsonMerge { at } if at.is_empty());
-            }
-            HookSurface::Extension { file, .. } if relative == Path::new(file) => {
-                return matches!(mode, WriteMode::Create);
-            }
-            HookSurface::ClaudeBundle { dir, .. } | HookSurface::FlatBundle { dir, .. }
-                if relative.parent() == Some(Path::new(dir))
-                    && relative.extension().is_some_and(|ext| ext == "json") =>
-            {
-                return matches!(mode, WriteMode::Create);
-            }
-            _ => {}
-        }
-    }
-    false
+    operators
+        .iter()
+        .any(|ops| ops.destination(relative).as_ref() == Some(mode))
 }
 
-/// Whether `relative` names a harness catalog store destination at all —
-/// a settings file or a bundle-store `.json` — regardless of write mode.
-/// The legacy extras boundary uses it to keep a store path from
-/// masquerading as an extra under a mode its store never accepts.
-fn catalog_destination(relative: &Path) -> bool {
-    for harness_name in harnesses::NAMES {
-        let Some(harness) = harnesses::named(harness_name) else {
-            continue;
-        };
-        match &harness.surface {
-            HookSurface::Claude { file, .. }
-            | HookSurface::NamedBundle { file, .. }
-            | HookSurface::Flat { file, .. }
-            | HookSurface::Extension { file, .. }
-                if relative == Path::new(file) =>
-            {
-                return true;
-            }
-            HookSurface::ClaudeBundle { dir, .. } | HookSurface::FlatBundle { dir, .. }
-                if relative.parent() == Some(Path::new(dir))
-                    && relative.extension().is_some_and(|ext| ext == "json") =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+fn catalog_destination(operators: &[&dyn HookOps], relative: &Path) -> bool {
+    operators
+        .iter()
+        .any(|ops| ops.destination(relative).is_some())
+        || a4aa::hooks::operators().any(|ops| ops.destination(relative).is_some())
 }
 
 fn ledger_relative(name: &str) -> PathBuf {
@@ -936,8 +924,8 @@ fn read_ledger_record(root: &Path, relative: &Path) -> io::Result<LedgerRead> {
 /// The ledger directory is listed through the anchored fd and each record
 /// is read through the same no-follow chain as artifact writes: a
 /// symlinked `.ahe` component or ledger file claims nothing.
-fn load_ledgers(root: &Path) -> io::Result<Vec<Ledger>> {
-    load_records(root, LEDGER_DIR)
+fn load_ledgers(operators: &[&dyn HookOps], root: &Path) -> io::Result<Vec<Ledger>> {
+    load_records(operators, root, LEDGER_DIR)
 }
 
 /// The direct read of the committed record filed under `name`.
@@ -961,13 +949,17 @@ enum CommittedRecord {
     Refused(String),
 }
 
-fn committed_record(root: &Path, name: &str) -> io::Result<CommittedRecord> {
+fn committed_record(
+    operators: &[&dyn HookOps],
+    root: &Path,
+    name: &str,
+) -> io::Result<CommittedRecord> {
     match read_ledger_record(root, &ledger_relative(name))? {
         LedgerRead::Missing => Ok(CommittedRecord::Missing),
         LedgerRead::Untrusted => Ok(CommittedRecord::Refused(
             "ledger record is not an owner-only engine file".to_owned(),
         )),
-        LedgerRead::Trusted(text) => match parse_ledger(&text, name) {
+        LedgerRead::Trusted(text) => match parse_ledger(operators, &text, name) {
             Ok(ledger) => Ok(CommittedRecord::Proven(ledger)),
             Err(message) => Ok(CommittedRecord::Refused(message)),
         },
@@ -978,8 +970,8 @@ fn committed_record(root: &Path, name: &str) -> io::Result<CommittedRecord> {
 /// an interrupted install left behind. Its claims conflict the same way
 /// a committed ledger's do: the files it proves ownership of stay
 /// spoken for until resume or uninstall settles them.
-fn load_pending_records(root: &Path) -> io::Result<Vec<Ledger>> {
-    load_records(root, PENDING_DIR)
+fn load_pending_records(operators: &[&dyn HookOps], root: &Path) -> io::Result<Vec<Ledger>> {
+    load_records(operators, root, PENDING_DIR)
 }
 
 /// The resolved pending view [`load_pending_records`] computes, with
@@ -989,9 +981,12 @@ fn load_pending_records(root: &Path) -> io::Result<Vec<Ledger>> {
 /// otherwise the peer recreating the recorded bytes would let a later
 /// uninstall re-resolve the stale `Reverting` mark as `Written` and
 /// strip entries the peer just wrote.
-fn load_pending_records_persisting(root: &Path) -> io::Result<Vec<Ledger>> {
+fn load_pending_records_persisting(
+    operators: &[&dyn HookOps],
+    root: &Path,
+) -> io::Result<Vec<Ledger>> {
     let mut records = Vec::new();
-    for (ledger, changed) in load_records_resolved(root, PENDING_DIR)? {
+    for (ledger, changed) in load_records_resolved(operators, root, PENDING_DIR)? {
         if changed {
             write_confined(root, &pending_relative(&ledger.name), &ledger_text(&ledger))?;
         }
@@ -1000,8 +995,8 @@ fn load_pending_records_persisting(root: &Path) -> io::Result<Vec<Ledger>> {
     Ok(records)
 }
 
-fn load_records(root: &Path, dir: &str) -> io::Result<Vec<Ledger>> {
-    Ok(load_records_resolved(root, dir)?
+fn load_records(operators: &[&dyn HookOps], root: &Path, dir: &str) -> io::Result<Vec<Ledger>> {
+    Ok(load_records_resolved(operators, root, dir)?
         .into_iter()
         .map(|(ledger, _)| ledger)
         .collect())
@@ -1014,7 +1009,11 @@ fn load_records(root: &Path, dir: &str) -> io::Result<Vec<Ledger>> {
 /// error reading an individual journal, must not pass for "no claims"
 /// and let peer writes proceed past ownership evidence they could not
 /// see — those errors fail closed.
-fn load_records_resolved(root: &Path, dir: &str) -> io::Result<Vec<(Ledger, bool)>> {
+fn load_records_resolved(
+    operators: &[&dyn HookOps],
+    root: &Path,
+    dir: &str,
+) -> io::Result<Vec<(Ledger, bool)>> {
     let names = match list_confined(root, Path::new(dir)) {
         Ok(names) => names,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1052,7 +1051,7 @@ fn load_records_resolved(root: &Path, dir: &str) -> io::Result<Vec<(Ledger, bool
         let mut ledger = None;
         if extension == "json" {
             if let Some(stem) = relative.file_stem().and_then(|stem| stem.to_str()) {
-                ledger = parse_ledger(&text, stem).ok();
+                ledger = parse_ledger(operators, &text, stem).ok();
             }
         }
         // A rename the exact interpretation misses can still hide a
@@ -1060,7 +1059,7 @@ fn load_records_resolved(root: &Path, dir: &str) -> io::Result<Vec<(Ledger, bool
         // entry — the alias then speaks for every bundle, the same
         // standing the same-name direct read already has.
         if ledger.is_none() {
-            ledger = case_alias_record(root, dir, entry, &names, &text)?;
+            ledger = case_alias_record(operators, root, dir, entry, &names, &text)?;
         }
         let Some(mut ledger) = ledger else {
             continue;
@@ -1109,6 +1108,7 @@ fn entry_resolves_at(root: &Path, dir: &str, entry: &str, canonical: &str) -> io
 /// filesystem that keeps the names distinct, the canonical path is
 /// missing or a different file and the entry claims nothing for `name`.
 fn case_alias_record(
+    operators: &[&dyn HookOps],
     root: &Path,
     dir: &str,
     entry: &str,
@@ -1136,7 +1136,7 @@ fn case_alias_record(
     if !entry_resolves_at(root, dir, entry, &canonical)? {
         return Ok(None);
     }
-    Ok(parse_ledger(text, &probe.name).ok())
+    Ok(parse_ledger(operators, text, &probe.name).ok())
 }
 
 /// Resolve parked `Intent` marks against the live tree: an artifact whose
@@ -1451,12 +1451,12 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
 
 /// Parse and identity-check a ledger record — the file's own `name` must
 /// be the bundle it is filed under.
-fn parse_ledger(text: &str, name: &str) -> Result<Ledger, String> {
+fn parse_ledger(operators: &[&dyn HookOps], text: &str, name: &str) -> Result<Ledger, String> {
     let ledger: Ledger = serde_json::from_str(text).map_err(|error| error.to_string())?;
     if ledger.schema != LEDGER_SCHEMA {
         return Err(format!("unrecognized ledger schema {:?}", ledger.schema));
     }
-    ledger.verify(name)?;
+    ledger.verify(name, operators)?;
     Ok(ledger)
 }
 
@@ -1481,7 +1481,11 @@ enum PendingRecord {
     Refused(io::ErrorKind, String),
 }
 
-fn pending_record_gate(root: &Path, name: &str) -> io::Result<PendingRecord> {
+fn pending_record_gate(
+    operators: &[&dyn HookOps],
+    root: &Path,
+    name: &str,
+) -> io::Result<PendingRecord> {
     let relative = pending_relative(name);
     match read_ledger_record(root, &relative)? {
         LedgerRead::Missing => Ok(PendingRecord::Missing),
@@ -1492,7 +1496,7 @@ fn pending_record_gate(root: &Path, name: &str) -> io::Result<PendingRecord> {
                 relative.display()
             ),
         )),
-        LedgerRead::Trusted(text) => match parse_ledger(&text, name) {
+        LedgerRead::Trusted(text) => match parse_ledger(operators, &text, name) {
             Ok(ledger) => Ok(PendingRecord::Proven(ledger)),
             Err(message) => Ok(PendingRecord::Refused(
                 io::ErrorKind::InvalidData,
@@ -1626,7 +1630,15 @@ impl std::error::Error for InstallError {
 /// plan is byte-idempotent and keeps the first ledger — its recorded
 /// originals are the pre-first-install state uninstall needs.
 pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, InstallError> {
-    let plan = bundle.plan().map_err(InstallError::Invalid)?;
+    install_bundle_with(root, bundle, &installed_ops())
+}
+
+pub fn install_bundle_with(
+    root: &Path,
+    bundle: &Bundle,
+    operators: &[&dyn HookOps],
+) -> Result<InstallReport, InstallError> {
+    let plan = bundle.plan_with(operators).map_err(InstallError::Invalid)?;
     let fingerprint = fingerprint(&plan);
     // Bundle mutations under one install root serialize on the install
     // lock: the conflict check, the apply and the ledger commit must not
@@ -1655,7 +1667,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
     // baseline itself and stays resumable across retries.
     let mut parked_here = false;
     loop {
-        let mut ledgers = load_ledgers(root).map_err(|source| InstallError::Ledger {
+        let mut ledgers = load_ledgers(operators, root).map_err(|source| InstallError::Ledger {
             path: root.join(LEDGER_DIR),
             source,
             unrestored: Vec::new(),
@@ -1671,10 +1683,12 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // resolves to it, and its baselines must govern reinstall
         // detection and conflicts instead of a fresh record claiming
         // the bundle's own applied bytes as originals.
-        match committed_record(root, &bundle.name).map_err(|source| InstallError::Ledger {
-            path: ledger_path(root, &bundle.name),
-            source,
-            unrestored: Vec::new(),
+        match committed_record(operators, root, &bundle.name).map_err(|source| {
+            InstallError::Ledger {
+                path: ledger_path(root, &bundle.name),
+                source,
+                unrestored: Vec::new(),
+            }
         })? {
             CommittedRecord::Refused(message) => {
                 return Err(InstallError::Conflicts(vec![
@@ -1696,10 +1710,12 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // mark reconciled `Unwritten` cannot resurrect later as
         // `Written` when a peer's install re-creates the recorded bytes.
         let mut pending_records =
-            load_pending_records_persisting(root).map_err(|source| InstallError::Ledger {
-                path: root.join(PENDING_DIR),
-                source,
-                unrestored: Vec::new(),
+            load_pending_records_persisting(operators, root).map_err(|source| {
+                InstallError::Ledger {
+                    path: root.join(PENDING_DIR),
+                    source,
+                    unrestored: Vec::new(),
+                }
             })?;
 
         // A pending record survives an interrupted install. Same fingerprint
@@ -1713,9 +1729,11 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // reaches the conflict pass here, and one custody or provenance
         // cannot clear refuses the install it would block.
         let pending =
-            match pending_record_gate(root, &bundle.name).map_err(|source| InstallError::Read {
-                path: root.join(pending_relative(&bundle.name)),
-                source,
+            match pending_record_gate(operators, root, &bundle.name).map_err(|source| {
+                InstallError::Read {
+                    path: root.join(pending_relative(&bundle.name)),
+                    source,
+                }
             })? {
                 PendingRecord::Refused(kind, message) => {
                     return Err(InstallError::Read {
@@ -2388,6 +2406,14 @@ impl std::error::Error for UninstallError {
 /// mutation, so a substituted or modified record cannot aim a restore,
 /// rewrite or delete outside the bundle's own stores.
 pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, UninstallError> {
+    uninstall_bundle_with(root, name, &installed_ops())
+}
+
+pub fn uninstall_bundle_with(
+    root: &Path,
+    name: &str,
+    operators: &[&dyn HookOps],
+) -> Result<UninstallReport, UninstallError> {
     if !valid_name(name) {
         return Err(UninstallError::InvalidName {
             name: name.to_owned(),
@@ -2533,12 +2559,12 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
                 }
                 // A journal filed under this name must speak for it —
                 // the same provenance gate the committed record passes.
-                journal
-                    .verify(name)
-                    .map_err(|message| UninstallError::UntrustedLedger {
+                journal.verify(name, operators).map_err(|message| {
+                    UninstallError::UntrustedLedger {
                         path: pending_file.clone(),
                         message,
-                    })?;
+                    }
+                })?;
                 reconcile_intents(root, &mut journal);
                 if let Some(blocked) = unresolved_mark(&journal) {
                     return Err(UninstallError::Restore {
@@ -2566,7 +2592,7 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
         }
     }
     ledger
-        .verify(name)
+        .verify(name, operators)
         .map_err(|message| UninstallError::UntrustedLedger {
             path: record_file.clone(),
             message,

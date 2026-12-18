@@ -641,7 +641,24 @@ fn main() {
     };
     let fail_closed = args.iter().any(|a| a == "--fail-closed");
 
-    let payload = stdin_payload();
+    let raw = stdin_payload();
+    let payload = match a4aa::hooks::operator(&harness) {
+        Some(ops) => {
+            let install_event = a4aa::hooks::HookEvent::ALL
+                .iter()
+                .copied()
+                .find(|ev| HookEvent::from(*ev) == event)
+                .expect("complete native vocabulary");
+            match ops.normalize(install_event, &raw) {
+                Ok(payload) => payload,
+                Err(reason) => {
+                    eprintln!("invalid hook payload: {reason}");
+                    std::process::exit(2)
+                }
+            }
+        }
+        None => raw,
+    };
     // Session key: a trusted caller pins it with --session; otherwise the
     // known payload spellings plus their nested-object fallbacks are
     // coalesced. Either way the id is only trusted as far as its source.
