@@ -5,6 +5,8 @@ version = 4
 [[package]]
 name = "a4aa"
 version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3651880de51fd9fcb9f7cd132ab1fddb129e610f89194da59675659a0733985"
 dependencies = [
  "acop-usage-core",
  "agent-client-protocol",
