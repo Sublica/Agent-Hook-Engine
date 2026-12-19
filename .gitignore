@@ -43,3 +43,6 @@ Thumbs.db
 # Python interpreter artifacts
 __pycache__/
 *.py[cod]
+
+# Optional local Cargo patch overrides (never committed)
+/.cargo/local.toml
