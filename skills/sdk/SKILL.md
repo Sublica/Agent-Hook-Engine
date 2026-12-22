@@ -49,3 +49,9 @@ The host supplies the document, event, payload and mutable State, and persists S
   the same program is valid input for every harness — degradation is
   declared, not improvised.
 - Evaluation preserves program ordering but environment, time, file and Run expressions depend on their declared inputs. The SDK host owns State persistence and execution of returned effects.
+- For standalone expressions, pass an explicit map in `eval::EvalContext`
+  to `eval::eval_with_context`. Missing keys yield `null`. Hook adapters
+  resolve only keys named by `env` expressions.
+- Pass `lifecycle::LifecycleConfig` to `lifecycle::fire_configured` to
+  set `retention.session_ttl_secs` for a state directory. Use
+  `lifecycle::fire_with_config` when supplying a custom operator.

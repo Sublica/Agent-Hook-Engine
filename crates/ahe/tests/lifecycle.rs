@@ -191,6 +191,61 @@ fn unsupported_points_report_fallback_instead_of_installing() {
 }
 
 #[test]
+fn fire_loads_host_retention_before_effects_and_scopes_binding_inputs() {
+    let home = TempHome::new("retention");
+    let spec = Spec {
+        schema: lifecycle::SPEC_SCHEMA.to_owned(),
+        set: "kit".into(),
+        harness: "claude".into(),
+        state_dir: home.path().join("state").to_string_lossy().into_owned(),
+        binding: Binding {
+            condition: Some(
+                serde_json::from_value(json!({
+                    "op":"eq","a":{"op":"env","name":"HOOK_MODE"},"b":{"op":"lit","v":"active"}
+                }))
+                .unwrap(),
+            ),
+            guard: Guard::OncePer {
+                key: ahe::model::Expr::Env {
+                    name: "HOOK_JOB".into(),
+                },
+            },
+            ..binding(
+                "on-end",
+                HookEvent::SessionEnd,
+                Reaction::Command {
+                    command: format!("echo fired >> '{}'", home.path().join("fired").display()),
+                },
+            )
+        },
+    };
+    let path = home.path().join("binding.json");
+    fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let config = home.path().join("config.json");
+    let invoke = |job: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ahe"))
+            .args(["fire", "--binding"])
+            .arg(&path)
+            .arg("--config")
+            .arg(&config)
+            .args(["--session", "active"])
+            .env("HOOK_MODE", "active")
+            .env("HOOK_JOB", job)
+            .output()
+            .unwrap()
+    };
+    fs::write(&config, r#"{"retention":{"session_ttl_secs":-1}}"#).unwrap();
+    assert_eq!(invoke("one").status.code(), Some(2));
+    assert!(!home.exists("state"));
+    fs::write(&config, r#"{"retention":{"session_ttl_secs":0}}"#).unwrap();
+    for job in ["one", "one", "two"] {
+        assert!(invoke(job).status.success());
+    }
+    assert_eq!(home.read("fired").lines().count(), 2);
+    assert!(!home.exists("state/.ahe-sweep"));
+}
+
+#[test]
 fn ahe_fire_cli_honors_the_once_per_session_token() {
     let home = TempHome::new("cli-fire");
     let marker = home.path().join("fired.log");

@@ -75,6 +75,12 @@ processes. The SDK host owns event delivery, durable `State` storage, execution
 of returned effects, agent session driving, credential custody, and
 authorization for configured commands.
 
+Each hook invocation resolves only names declared by `env` expressions in
+the program, mounted scope or lifecycle binding. Missing values yield JSON
+`null`. For standalone expressions, `eval::eval_with_context` accepts an
+`eval::EvalContext` built from compiled patterns and an explicit map, with
+no fallback to the process environment.
+
 ## Per-event CLI — ahe run
 
 ```sh
@@ -212,8 +218,14 @@ shim subcommand per delivered event:
 
 ```sh
 ahe fire --binding "$HOME/.ahe/lifecycle/<encoded>.json" \
-    [--session ID] [--state-dir DIR] < event.json
+    [--config lifecycle.json] [--session ID] [--state-dir DIR] < event.json
 ```
+
+Use `{"retention":{"session_ttl_secs":2592000}}` for a 30-day idle
+horizon (the default). The value must be an unsigned integer in seconds;
+zero disables cleanup. Rust hosts pass `lifecycle::LifecycleConfig` to
+`fire_configured` or `fire_with_config` for a custom operator. `fire` and
+`fire_with` use the defaults.
 
 Spec filenames, token names and counter keys are encoded components:
 `ahe::eval::encode_component` joins `set`, `harness` and `name` with a

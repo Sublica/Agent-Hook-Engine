@@ -6,6 +6,7 @@
 //! `journal` are returned as *intents* (the host shim performs the side
 //! effect); `run` actually executes because its stdout must merge.
 
+pub use crate::context::EvalContext;
 use crate::model::{Compiled, Expr, Patterns, Step};
 use crate::HookEvent;
 use serde_json::{Map, Value};
@@ -705,13 +706,31 @@ fn ord(l: &Value, r: &Value, v: &mut Vec<String>, what: &str) -> Option<std::cmp
 /// `cx` is the borrowed pattern table the caller compiled up front: a
 /// program's [`Compiled`] table, a mounted scope's, or a binding's.
 pub fn eval(e: &Expr, p: &Value, s: &State, cx: &Patterns<'_>, v: &mut Vec<String>) -> Value {
+    let context = EvalContext::for_expression(cx, e);
+    eval_with_context(e, p, s, &context, v)
+}
+
+/// Evaluate using only the caller-supplied inputs, even for nested expressions.
+pub fn eval_with_context(
+    e: &Expr,
+    p: &Value,
+    s: &State,
+    cx: &EvalContext<'_>,
+    v: &mut Vec<String>,
+) -> Value {
+    use self::eval_with_context as eval;
     use Expr::*;
     match e {
         Lit { v } => v.clone(),
         Payload { path } => lookup(p, path).cloned().unwrap_or(Value::Null),
         Checkpoint { key } => s.checkpoints.get(key).cloned().unwrap_or(Value::Null),
         Counter { name } => Value::from(*s.counters.get(name).unwrap_or(&0)),
-        Env { name } => std::env::var(name).map(Value::from).unwrap_or(Value::Null),
+        Env { name } => cx
+            .env
+            .get(name.as_str())
+            .cloned()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
         Eq { a, b } => Value::from(eval(a, p, s, cx, v) == eval(b, p, s, cx, v)),
         Ne { a, b } => Value::from(eval(a, p, s, cx, v) != eval(b, p, s, cx, v)),
         Lt { a, b } | Le { a, b } | Gt { a, b } | Ge { a, b } => {
@@ -749,7 +768,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, cx: &Patterns<'_>, v: &mut Vec<Strin
                 }
                 None => target.to_string(),
             };
-            let hit = match cx.expr_regex(re) {
+            let hit = match cx.patterns.expr_regex(re) {
                 Some(Ok(r)) => r.is_match(&text),
                 Some(Err(e)) => {
                     v.push(format!("matches: invalid regex {re:?}: {e}"));
@@ -805,7 +824,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, cx: &Patterns<'_>, v: &mut Vec<Strin
         },
         Replace { re, with, on } => {
             let t = eval(on, p, s, cx, v);
-            match (cx.expr_regex(re), t.as_str()) {
+            match (cx.patterns.expr_regex(re), t.as_str()) {
                 (Some(Ok(r)), Some(t)) => Value::from(r.replace_all(t, with.as_str()).to_string()),
                 (Some(Err(e)), _) => {
                     v.push(format!("replace: invalid regex {re:?}: {e}"));
@@ -1375,12 +1394,12 @@ fn argv_of(
     item: &crate::model::ArgvItem,
     p: &Value,
     s: &State,
-    cx: &Patterns<'_>,
+    cx: &EvalContext<'_>,
     v: &mut Vec<String>,
 ) -> String {
     match item {
         crate::model::ArgvItem::Lit(t) => t.clone(),
-        crate::model::ArgvItem::Expr(e) => match eval(e, p, s, cx, v) {
+        crate::model::ArgvItem::Expr(e) => match eval_with_context(e, p, s, cx, v) {
             Value::String(t) => t,
             other => other.to_string(),
         },
@@ -1391,12 +1410,12 @@ pub(crate) fn eval_text(
     t: &crate::model::Text,
     p: &Value,
     s: &State,
-    cx: &Patterns<'_>,
+    cx: &EvalContext<'_>,
     v: &mut Vec<String>,
 ) -> String {
     match t {
         crate::model::Text::Lit(t) => t.clone(),
-        crate::model::Text::Expr(e) => match eval(e, p, s, cx, v) {
+        crate::model::Text::Expr(e) => match eval_with_context(e, p, s, cx, v) {
             Value::String(s) => s,
             other => other.to_string(),
         },
@@ -1421,7 +1440,7 @@ fn exec_steps(
     steps: &[Step],
     p: &Value,
     s: &mut State,
-    cx: &Patterns<'_>,
+    cx: &EvalContext<'_>,
     rsp: &mut Response,
     deadline: Option<Instant>,
 ) {
@@ -1447,18 +1466,18 @@ fn exec_steps(
             Step::Approve => rsp.decision = rsp.decision.max(Decision::Approve),
             Step::Defer { resume } => {
                 rsp.decision = rsp.decision.max(Decision::Defer);
-                let payload = eval(resume, p, s, cx, &mut rsp.violations);
+                let payload = eval_with_context(resume, p, s, cx, &mut rsp.violations);
                 rsp.defers.push(payload);
             }
             Step::Forward { validator, context } => {
                 rsp.decision = rsp.decision.max(Decision::Forward);
-                let target = match eval(validator, p, s, cx, &mut rsp.violations) {
+                let target = match eval_with_context(validator, p, s, cx, &mut rsp.violations) {
                     Value::String(t) => t,
                     other => other.to_string(),
                 };
                 let context = context
                     .as_ref()
-                    .map(|c| eval(c, p, s, cx, &mut rsp.violations));
+                    .map(|c| eval_with_context(c, p, s, cx, &mut rsp.violations));
                 rsp.forwards.push(ForwardTarget {
                     validator: target,
                     context,
@@ -1523,8 +1542,8 @@ fn exec_steps(
                 }
             }
             Step::Journal { sink, fields } => {
-                let path = eval(sink, p, s, cx, &mut rsp.violations);
-                let rec = eval(fields, p, s, cx, &mut rsp.violations);
+                let path = eval_with_context(sink, p, s, cx, &mut rsp.violations);
+                let rec = eval_with_context(fields, p, s, cx, &mut rsp.violations);
                 let rec = match rec {
                     Value::Object(o) => o,
                     other => {
@@ -1539,7 +1558,7 @@ fn exec_steps(
                 }
             }
             Step::CheckpointSet { key, value } => {
-                let val = eval(value, p, s, cx, &mut rsp.violations);
+                let val = eval_with_context(value, p, s, cx, &mut rsp.violations);
                 s.checkpoints.insert(key.clone(), val.clone());
                 s.ops.push(StateOp::CheckpointSet {
                     key: key.clone(),
@@ -1547,11 +1566,11 @@ fn exec_steps(
                 });
             }
             Step::CounterAdd { name, delta } => {
-                let key = match eval(name, p, s, cx, &mut rsp.violations) {
+                let key = match eval_with_context(name, p, s, cx, &mut rsp.violations) {
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
-                let d = eval(delta, p, s, cx, &mut rsp.violations)
+                let d = eval_with_context(delta, p, s, cx, &mut rsp.violations)
                     .as_i64()
                     .unwrap_or(0);
                 *s.counters.entry(key.clone()).or_insert(0) += d;
@@ -1561,11 +1580,11 @@ fn exec_steps(
                 });
             }
             Step::CounterSet { name, value } => {
-                let key = match eval(name, p, s, cx, &mut rsp.violations) {
+                let key = match eval_with_context(name, p, s, cx, &mut rsp.violations) {
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
-                let val = eval(value, p, s, cx, &mut rsp.violations)
+                let val = eval_with_context(value, p, s, cx, &mut rsp.violations)
                     .as_i64()
                     .unwrap_or(0);
                 s.counters.insert(key.clone(), val);
@@ -1575,7 +1594,7 @@ fn exec_steps(
                 });
             }
             Step::ListPush { key, value, max } => {
-                let val = eval(value, p, s, cx, &mut rsp.violations);
+                let val = eval_with_context(value, p, s, cx, &mut rsp.violations);
                 let l = s.lists.entry(key.clone()).or_default();
                 l.push(val.clone());
                 if let Some(max) = max {
@@ -1589,7 +1608,7 @@ fn exec_steps(
                 });
             }
             Step::When { cond, then } => {
-                if truthy(&eval(cond, p, s, cx, &mut rsp.violations)) {
+                if truthy(&eval_with_context(cond, p, s, cx, &mut rsp.violations)) {
                     exec_steps(then, p, s, cx, rsp, deadline);
                 }
             }
@@ -1640,6 +1659,7 @@ pub fn run_program_with_deadline(
     s: &mut State,
     deadline: Option<Instant>,
 ) -> Response {
+    let context = EvalContext::for_hook(&prog.patterns);
     let mut rsp = Response::default();
     for (index, h) in prog
         .program()
@@ -1655,7 +1675,7 @@ pub fn run_program_with_deadline(
         if h.matcher.is_some() && !matcher_matches(prog, index, p, &mut rsp.violations) {
             continue;
         }
-        exec_steps(&h.steps, p, s, &prog.patterns, &mut rsp, deadline);
+        exec_steps(&h.steps, p, s, &context, &mut rsp, deadline);
         if rsp.timed_out {
             break;
         }
@@ -1895,6 +1915,34 @@ mod tests {
         let r2 = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
         assert_eq!(r1.contexts, ["hi"]);
         assert!(r2.contexts.is_empty()); // Theorem 5
+    }
+
+    #[test]
+    fn nested_env_reads_only_supplied_inputs() {
+        let patterns = Patterns::empty();
+        let context = EvalContext::new(&patterns, HashMap::from([("mode", "local".to_string())]));
+        let expr = Expr::Arr {
+            args: vec![
+                Expr::Env {
+                    name: "mode".into(),
+                },
+                Expr::Env {
+                    name: "PATH".into(),
+                },
+            ],
+        };
+        let mut diagnostics = Vec::new();
+        assert_eq!(
+            eval_with_context(
+                &expr,
+                &json!({}),
+                &State::default(),
+                &context,
+                &mut diagnostics
+            ),
+            json!(["local", null])
+        );
+        assert!(diagnostics.is_empty());
     }
 
     #[test]

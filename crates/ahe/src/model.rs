@@ -324,6 +324,7 @@ pub enum Expr {
 /// same diagnostic at every use site.
 pub struct Patterns<'a> {
     regexes: std::collections::HashMap<&'a str, Result<regex::Regex, String>>,
+    pub(crate) env_keys: std::collections::HashSet<&'a str>,
 }
 
 impl<'a> Patterns<'a> {
@@ -331,6 +332,7 @@ impl<'a> Patterns<'a> {
     /// diagnostic so the checker and the evaluator report the same string.
     pub fn compile(patterns: impl IntoIterator<Item = &'a str>) -> Self {
         Patterns {
+            env_keys: Default::default(),
             regexes: patterns
                 .into_iter()
                 .map(|p| (p, compile_regex(p)))
@@ -342,6 +344,7 @@ impl<'a> Patterns<'a> {
     /// the same refusal a compiled program gives an absent pattern.
     pub fn empty() -> Patterns<'static> {
         Patterns {
+            env_keys: Default::default(),
             regexes: std::collections::HashMap::new(),
         }
     }
@@ -357,16 +360,28 @@ fn compile_regex(pattern: &str) -> Result<regex::Regex, String> {
     regex::Regex::new(pattern).map_err(|e| e.to_string())
 }
 
-/// Every `matches`/`replace` pattern text inside one expression.
-pub(crate) fn collect_expr<'a>(e: &'a Expr, patterns: &mut std::collections::HashSet<&'a str>) {
+#[derive(Default)]
+pub(crate) struct Declarations<'a> {
+    regexes: std::collections::HashSet<&'a str>,
+    pub(crate) env_keys: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> Declarations<'a> {
+    pub(crate) fn compile(self) -> Patterns<'a> {
+        let mut patterns = Patterns::compile(self.regexes);
+        patterns.env_keys = self.env_keys;
+        patterns
+    }
+}
+
+pub(crate) fn collect_expr<'a>(e: &'a Expr, patterns: &mut Declarations<'a>) {
     use Expr::*;
     match e {
-        Matches { re, on } => {
-            patterns.insert(re.as_str());
-            collect_expr(on, patterns);
+        Env { name } => {
+            patterns.env_keys.insert(name);
         }
-        Replace { re, on, .. } => {
-            patterns.insert(re.as_str());
+        Matches { re, on } | Replace { re, on, .. } => {
+            patterns.regexes.insert(re.as_str());
             collect_expr(on, patterns);
         }
         Eq { a, b }
@@ -418,7 +433,6 @@ pub(crate) fn collect_expr<'a>(e: &'a Expr, patterns: &mut std::collections::Has
         | Payload { .. }
         | Checkpoint { .. }
         | Counter { .. }
-        | Env { .. }
         | Now
         | ListLen { .. }
         | ListCountMax { .. }
@@ -428,14 +442,13 @@ pub(crate) fn collect_expr<'a>(e: &'a Expr, patterns: &mut std::collections::Has
     }
 }
 
-/// Every `matches`/`replace` pattern text inside one text field.
-pub(crate) fn collect_text<'a>(t: &'a Text, patterns: &mut std::collections::HashSet<&'a str>) {
+pub(crate) fn collect_text<'a>(t: &'a Text, patterns: &mut Declarations<'a>) {
     if let Text::Expr(e) = t {
         collect_expr(e, patterns);
     }
 }
 
-fn collect_steps<'a>(steps: &'a [Step], patterns: &mut std::collections::HashSet<&'a str>) {
+fn collect_steps<'a>(steps: &'a [Step], patterns: &mut Declarations<'a>) {
     for step in steps {
         match step {
             Step::Inject { text }
@@ -503,7 +516,7 @@ impl Program {
     /// plus `matches`/`replace` expressions — once, up front. Pass the result
     /// to [`crate::check::check_program`] and [`crate::eval::run_program`].
     pub fn compile(&self) -> Compiled<'_> {
-        let mut patterns = std::collections::HashSet::new();
+        let mut patterns = Declarations::default();
         for handler in &self.handlers {
             collect_steps(&handler.steps, &mut patterns);
         }
@@ -514,7 +527,7 @@ impl Program {
                 .iter()
                 .map(|h| h.matcher.as_deref().map(compile_regex))
                 .collect(),
-            patterns: Patterns::compile(patterns),
+            patterns: patterns.compile(),
         }
     }
 }

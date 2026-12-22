@@ -138,8 +138,13 @@ store as `ahe fire` invocations pointing at spec files under
 
 ```
 ahe fire --binding "$HOME/.ahe/lifecycle/<set>-<harness>-<name>.json" \
-    [--session ID] [--state-dir DIR] < event.json
+    [--config lifecycle.json] [--session ID] [--state-dir DIR] < event.json
 ```
+
+The optional host config is JSON: `{"retention":{"session_ttl_secs":2592000}}`.
+The default is 30 days of inactivity. Zero disables cleanup. Use the same
+policy for all deliveries sharing a state directory. Invalid settings
+stop the invocation before any state or reaction is touched.
 
 The shim counts the delivery, evaluates the binding's incremental
 condition against payload + session state, claims its guard token

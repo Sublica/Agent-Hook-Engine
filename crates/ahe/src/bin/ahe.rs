@@ -3,7 +3,7 @@
 //!   ahe run --program P.json --harness devin --event stop \
 //!       --state-dir DIR [--session ID] [--timeout-ms N] [--verdict PATH]
 //!       [--scopes S.json] [--fail-closed]
-//!   ahe fire --binding B.json [--session ID] [--state-dir DIR]
+//!   ahe fire --binding B.json [--config FILE] [--session ID] [--state-dir DIR]
 //!
 //! stdin: the host's event payload JSON. stdout: the harness's hook contract
 //! JSON. State (checkpoints/counters/once-fences) persists per session under
@@ -44,7 +44,7 @@
 use ahe::check::check_program;
 use ahe::emit::{emit, rewrite_target};
 use ahe::eval::{run_program_with_deadline, session_key, Decision, Response, State};
-use ahe::lifecycle::Spec;
+use ahe::lifecycle::{LifecycleConfig, Spec};
 use ahe::model::Program;
 use ahe::scope::Scope;
 use ahe::verdict::Verdict;
@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: ahe run --program P --harness H --event E --state-dir D \
                      [--session ID] [--timeout-ms N] [--verdict PATH] [--scopes S] \
                      [--fail-closed]\n       \
-                     ahe fire --binding B.json [--session ID] [--state-dir D]";
+                     ahe fire --binding B.json [--config FILE] [--session ID] [--state-dir D]";
 
 fn arg(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -96,7 +96,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
 ];
 
 /// `fire` takes a value for every option it understands.
-const FIRE_VALUE_FLAGS: &[&str] = &["--binding", "--session", "--state-dir"];
+const FIRE_VALUE_FLAGS: &[&str] = &["--binding", "--config", "--session", "--state-dir"];
 
 fn stdin_payload() -> Value {
     let mut stdin = String::new();
@@ -135,13 +135,24 @@ fn fire(args: &[String]) -> ! {
         );
         std::process::exit(2);
     }
+    let config = arg(args, "--config").map_or_else(LifecycleConfig::default, |path| {
+        let file = std::fs::File::open(&path).unwrap_or_else(|e| {
+            eprintln!("cannot read {path}: {e}");
+            std::process::exit(2)
+        });
+        serde_json::from_reader(std::io::BufReader::new(file)).unwrap_or_else(|e| {
+            eprintln!("invalid lifecycle config {path}: {e}");
+            std::process::exit(2)
+        })
+    });
     let payload = stdin_payload();
     let session = arg(args, "--session").unwrap_or_else(|| session_key(&payload));
-    let outcome = ahe::lifecycle::fire(
+    let outcome = ahe::lifecycle::fire_configured(
         &spec,
         &payload,
         &session,
         arg(args, "--state-dir").as_deref(),
+        &config,
     );
     for d in &outcome.diagnostics {
         eprintln!("{d}");

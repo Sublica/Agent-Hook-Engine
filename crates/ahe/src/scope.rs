@@ -15,8 +15,8 @@
 //! carry. Whether a harness can evaluate a dimension at all is declared
 //! per host in [`crate::caps::ScopeCaps`].
 
-use crate::eval::{self, Decision, ForwardTarget, Response, State};
-use crate::model::{collect_expr, collect_text, Expr, Patterns, Text};
+use crate::eval::{self, Decision, EvalContext, ForwardTarget, Response, State};
+use crate::model::{collect_expr, collect_text, Declarations, Expr, Patterns, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -114,7 +114,7 @@ impl Scope {
     /// and calls [`CompiledScope::evaluate`] — compilation, including its
     /// errors, is a mount-time cost, not a per-event cost.
     pub fn compile(&self) -> CompiledScope<'_> {
-        let mut patterns = std::collections::HashSet::new();
+        let mut patterns = Declarations::default();
         for rule in &self.rules {
             if let Some(args) = &rule.args {
                 collect_expr(args, &mut patterns);
@@ -152,7 +152,7 @@ impl Scope {
                         .map(|pred| regex::Regex::new(&pred.re).map_err(|e| e.to_string())),
                 })
                 .collect(),
-            patterns: Patterns::compile(patterns),
+            patterns: patterns.compile(),
         }
     }
 
@@ -169,10 +169,11 @@ impl<'s> CompiledScope<'s> {
     /// Fold every mounted rule into one response against the prepared
     /// predicates — mount order is preserved.
     pub fn evaluate(&self, p: &Value, s: &State) -> Response {
+        let context = EvalContext::for_hook(&self.patterns);
         let mut rsp = Response::default();
         for prepared in &self.rules {
-            if let Some(verdict) = prepared.outcome(p, s, &self.patterns, &mut rsp.violations) {
-                apply(verdict, p, s, &self.patterns, &mut rsp);
+            if let Some(verdict) = prepared.outcome(p, s, &context, &mut rsp.violations) {
+                apply(verdict, p, s, &context, &mut rsp);
             }
         }
         rsp
@@ -196,9 +197,9 @@ fn re_match(re: &Result<regex::Regex, String>, text: &str, dim: &str) -> Predica
     }
 }
 
-fn args_predicate(e: &Expr, p: &Value, s: &State, cx: &Patterns<'_>) -> Predicate {
+fn args_predicate(e: &Expr, p: &Value, s: &State, cx: &EvalContext<'_>) -> Predicate {
     let mut violations = Vec::new();
-    let v = eval::eval(e, p, s, cx, &mut violations);
+    let v = eval::eval_with_context(e, p, s, cx, &mut violations);
     if !violations.is_empty() {
         return Predicate::Unevaluable(format!("args: {}", violations.join("; ")));
     }
@@ -222,7 +223,7 @@ impl<'s> PreparedRule<'s> {
         &self,
         p: &Value,
         s: &State,
-        cx: &Patterns<'_>,
+        cx: &EvalContext<'_>,
         violations: &mut Vec<String>,
     ) -> Option<&'s ScopeVerdict> {
         let rule = self.rule;
@@ -273,7 +274,7 @@ impl<'s> PreparedRule<'s> {
     }
 }
 
-fn apply(verdict: &ScopeVerdict, p: &Value, s: &State, cx: &Patterns<'_>, rsp: &mut Response) {
+fn apply(verdict: &ScopeVerdict, p: &Value, s: &State, cx: &EvalContext<'_>, rsp: &mut Response) {
     match verdict {
         ScopeVerdict::Allow => rsp.decision = rsp.decision.max(Decision::Approve),
         ScopeVerdict::Deny { reason } => {
@@ -283,18 +284,19 @@ fn apply(verdict: &ScopeVerdict, p: &Value, s: &State, cx: &Patterns<'_>, rsp: &
         }
         ScopeVerdict::Defer { resume } => {
             rsp.decision = rsp.decision.max(Decision::Defer);
-            let payload = eval::eval(resume, p, s, cx, &mut rsp.violations);
+            let payload = eval::eval_with_context(resume, p, s, cx, &mut rsp.violations);
             rsp.defers.push(payload);
         }
         ScopeVerdict::Forward { validator, context } => {
             rsp.decision = rsp.decision.max(Decision::Forward);
-            let validator = match eval::eval(validator, p, s, cx, &mut rsp.violations) {
+            let validator = match eval::eval_with_context(validator, p, s, cx, &mut rsp.violations)
+            {
                 Value::String(t) => t,
                 other => other.to_string(),
             };
             let context = context
                 .as_ref()
-                .map(|c| eval::eval(c, p, s, cx, &mut rsp.violations));
+                .map(|c| eval::eval_with_context(c, p, s, cx, &mut rsp.violations));
             rsp.forwards.push(ForwardTarget { validator, context });
         }
     }

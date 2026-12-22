@@ -24,10 +24,10 @@
 //! invokes: it claims the guard token atomically, evaluates the condition
 //! and performs the reaction, emitting a hook contract on stdout.
 
-use crate::eval::{self, State};
+use crate::eval::{self, EvalContext, State};
 use crate::install::{self, Artifact, HookDecl, HookIntent, WriteMode};
 use crate::install::{HookEvent, InstallationPlan, Support};
-use crate::model::{collect_expr, Expr, Patterns};
+use crate::model::{collect_expr, Declarations, Expr};
 use a4aa::hooks::{operator, HookOps};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +40,28 @@ use std::time::Duration;
 pub const SPEC_SCHEMA: &str = "ahe.lifecycle.v1";
 /// Home-relative directory the spec artifacts live under.
 pub const SPEC_DIR: &str = ".ahe/lifecycle";
+
+/// Host policy applies to the whole state directory, not individual bindings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LifecycleConfig {
+    pub retention: Retention,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Retention {
+    /// Seconds of inactivity before reclamation. Zero disables sweeping.
+    pub session_ttl_secs: u64,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            session_ttl_secs: 30 * 24 * 3600,
+        }
+    }
+}
 
 // ------------------------------ declaration -------------------------------
 
@@ -842,7 +864,7 @@ fn claim_guard(
     payload: &Value,
     state: &State,
     dir: &Path,
-    cx: &Patterns<'_>,
+    cx: &EvalContext<'_>,
     diagnostics: &mut Vec<String>,
     enforce: bool,
 ) -> Result<GuardClaim, std::io::Error> {
@@ -871,7 +893,7 @@ fn claim_guard(
         }
         Guard::OncePer { key } => {
             let mut violations = Vec::new();
-            let key = eval::eval(key, payload, state, cx, &mut violations);
+            let key = eval::eval_with_context(key, payload, state, cx, &mut violations);
             diagnostics.extend(violations);
             // The identity is the key's complete typed JSON — `"1"` and
             // `1` differ, so two distinct idempotency dimensions can
@@ -1066,14 +1088,14 @@ fn eval_condition(
     spec: &Spec,
     payload: &Value,
     state: &State,
-    cx: &Patterns<'_>,
+    cx: &EvalContext<'_>,
     diagnostics: &mut Vec<String>,
 ) -> Condition {
     match &spec.binding.condition {
         None => Condition::Holds,
         Some(cond) => {
             let mut violations = Vec::new();
-            let value = eval::eval(cond, payload, state, cx, &mut violations);
+            let value = eval::eval_with_context(cond, payload, state, cx, &mut violations);
             diagnostics.extend(violations.iter().cloned());
             if !violations.is_empty() {
                 return Condition::Faulted;
@@ -1764,6 +1786,22 @@ fn deny_contract(ops: &dyn HookOps, spec: &Spec, diagnostics: &mut Vec<String>) 
 /// `state_dir` overrides the directory recorded in the spec; either way a
 /// leading `~`/`$HOME` expands against the firing user's home.
 pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>) -> FireOutcome {
+    fire_configured(
+        spec,
+        payload,
+        session,
+        state_dir,
+        &LifecycleConfig::default(),
+    )
+}
+
+pub fn fire_configured(
+    spec: &Spec,
+    payload: &Value,
+    session: &str,
+    state_dir: Option<&str>,
+    config: &LifecycleConfig,
+) -> FireOutcome {
     let Some(ops) = operator(&spec.harness) else {
         return FireOutcome {
             fired: false,
@@ -1772,7 +1810,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
             diagnostics: vec!["unknown hook operator".into()],
         };
     };
-    fire_with(ops, spec, payload, session, state_dir)
+    fire_with_config(ops, spec, payload, session, state_dir, config)
 }
 
 pub fn fire_with(
@@ -1781,6 +1819,24 @@ pub fn fire_with(
     payload: &Value,
     session: &str,
     state_dir: Option<&str>,
+) -> FireOutcome {
+    fire_with_config(
+        ops,
+        spec,
+        payload,
+        session,
+        state_dir,
+        &LifecycleConfig::default(),
+    )
+}
+
+pub fn fire_with_config(
+    ops: &dyn HookOps,
+    spec: &Spec,
+    payload: &Value,
+    session: &str,
+    state_dir: Option<&str>,
+    config: &LifecycleConfig,
 ) -> FireOutcome {
     let reject = |reason: &str| {
         let mut diagnostics = vec![reason.to_string()];
@@ -1829,18 +1885,24 @@ pub fn fire_with(
         }
         state
     };
-    sweep_state_dir(state_dir, session);
+    sweep_state_dir(
+        state_dir,
+        session,
+        config.retention.session_ttl_secs,
+        epoch_secs(),
+    );
 
     // The condition and guard-key expressions are binding-fixed: compile
     // their patterns once for this invocation rather than per evaluation.
-    let mut pattern_set = std::collections::HashSet::new();
+    let mut pattern_set = Declarations::default();
     if let Some(cond) = &spec.binding.condition {
         collect_expr(cond, &mut pattern_set);
     }
     if let Guard::OncePer { key } = &spec.binding.guard {
         collect_expr(key, &mut pattern_set);
     }
-    let patterns = Patterns::compile(pattern_set);
+    let patterns = pattern_set.compile();
+    let context = EvalContext::for_hook(&patterns);
 
     let skip = |skipped: Skip, diagnostics: Vec<String>| FireOutcome {
         fired: false,
@@ -1849,7 +1911,7 @@ pub fn fire_with(
         diagnostics,
     };
 
-    match eval_condition(spec, payload, &state, &patterns, &mut diagnostics) {
+    match eval_condition(spec, payload, &state, &context, &mut diagnostics) {
         Condition::Holds => {}
         Condition::Misses => return skip(Skip::ConditionFalse, diagnostics),
         Condition::Faulted => {
@@ -1900,7 +1962,7 @@ pub fn fire_with(
         payload,
         &state,
         &dir,
-        &patterns,
+        &context,
         &mut diagnostics,
         enforce,
     ) {
@@ -2093,18 +2155,15 @@ pub fn fire_with(
     }
 }
 
-/// Default retention for session state: a session quiet for a month is
-/// stale. `AHE_SESSION_TTL_SECS` overrides; `0` disables reclamation.
-const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
 /// Housekeeping runs at most once an hour per state directory.
 const SWEEP_INTERVAL_SECS: u64 = 3600;
 
-fn file_age_secs(path: &Path) -> Option<u64> {
+fn file_age_secs(path: &Path, now: u64) -> Option<u64> {
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
     modified
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
-        .map(|d| epoch_secs().saturating_sub(d.as_secs()))
+        .map(|d| now.saturating_sub(d.as_secs()))
 }
 
 /// Reclaim session state that outlived its horizon: engine-owned session
@@ -2120,15 +2179,11 @@ fn file_age_secs(path: &Path) -> Option<u64> {
 /// entry) is left for the next round. The invoking session's own file and
 /// tokens are never touched. Sweep failures stay silent: housekeeping
 /// must never break a delivery.
-fn sweep_state_dir(dir: &Path, session: &str) {
-    let ttl = std::env::var("AHE_SESSION_TTL_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SESSION_TTL_SECS);
+fn sweep_state_dir(dir: &Path, session: &str, ttl: u64, now: u64) {
     if ttl == 0 {
         return;
     }
-    let stale = |path: &Path| file_age_secs(path).is_some_and(|age| age > ttl);
+    let stale = |path: &Path| file_age_secs(path, now).is_some_and(|age| age > ttl);
     let canonical = |name: &str| name.starts_with("s-") || name.starts_with("%k");
 
     // One pass per interval, claimed by the marker's mtime — even a failed
@@ -2138,11 +2193,11 @@ fn sweep_state_dir(dir: &Path, session: &str) {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .is_some_and(|d| d.as_secs() > epoch_secs().saturating_sub(SWEEP_INTERVAL_SECS))
+        .is_some_and(|d| d.as_secs() > now.saturating_sub(SWEEP_INTERVAL_SECS))
     {
         return;
     }
-    let _ = std::fs::write(&marker, epoch_secs().to_string());
+    let _ = std::fs::write(&marker, now.to_string());
 
     let current_state = State::path_in(dir, session);
     let current_tokens = eval::encode_component(session);
@@ -2176,7 +2231,7 @@ fn sweep_state_dir(dir: &Path, session: &str) {
                 .modified()
                 .ok()
                 .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                .is_some_and(|d| d.as_secs() < epoch_secs().saturating_sub(ttl));
+                .is_some_and(|d| d.as_secs() < now.saturating_sub(ttl));
             if !aged {
                 continue;
             }
@@ -2217,7 +2272,7 @@ fn sweep_state_dir(dir: &Path, session: &str) {
                 .modified()
                 .ok()
                 .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                .is_some_and(|d| d.as_secs() < epoch_secs().saturating_sub(ttl));
+                .is_some_and(|d| d.as_secs() < now.saturating_sub(ttl));
             if !aged {
                 continue;
             }
@@ -2228,7 +2283,7 @@ fn sweep_state_dir(dir: &Path, session: &str) {
                 continue;
             };
             let state_file = dir.join(".ahe-state").join(format!("{enc}.json"));
-            if state_file.exists() && file_age_secs(&state_file).is_none_or(|age| age <= ttl) {
+            if state_file.exists() && file_age_secs(&state_file, now).is_none_or(|age| age <= ttl) {
                 continue;
             }
             let all_stale = std::fs::read_dir(&path)
@@ -2251,7 +2306,7 @@ fn sweep_state_dir(dir: &Path, session: &str) {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.is_file() && file_age_secs(&entry.path()).is_some_and(|age| age > ttl) {
+            if meta.is_file() && stale(&entry.path()) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -3378,6 +3433,31 @@ mod tests {
     }
 
     #[test]
+    fn retention_is_strict_and_sweeps_skip_current_and_locked_sessions() {
+        for text in ["{}", r#"{"retention":{}}"#] {
+            let config: LifecycleConfig = serde_json::from_str(text).unwrap();
+            assert_eq!(config.retention.session_ttl_secs, 2_592_000);
+        }
+        for invalid in [json!(-1), json!(0.5), json!("3600"), Value::Null] {
+            assert!(serde_json::from_value::<LifecycleConfig>(
+                json!({"retention":{"session_ttl_secs":invalid}})
+            )
+            .is_err());
+        }
+        let dir = std::env::temp_dir().join(format!("ahe-locked-sweep-{}", std::process::id()));
+        for session in ["current", "locked", "expired"] {
+            State::default().save(&dir, session).unwrap();
+        }
+        let _lock = eval::lock_state(&dir, "locked").unwrap();
+        sweep_state_dir(&dir, "current", 60, epoch_secs() + 120);
+        assert!(State::path_in(&dir, "current").exists());
+        assert!(State::path_in(&dir, "locked").exists());
+        assert!(!State::path_in(&dir, "expired").exists());
+        drop(_lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn sweep_reclaims_stale_sessions_and_preserves_live_idempotency() {
         let dir = std::env::temp_dir().join(format!("ahe-sweep-{}", std::process::id()));
         let spec = Spec {
@@ -3422,10 +3502,13 @@ mod tests {
                 .unwrap();
         }
 
-        std::env::set_var("AHE_SESSION_TTL_SECS", "3600");
-        let first = fire(&spec, &json!({}), "live", None);
-        let second = fire(&spec, &json!({}), "live", None);
-        std::env::remove_var("AHE_SESSION_TTL_SECS");
+        sweep_state_dir(&dir, "live", 0, epoch_secs());
+        assert!(!dir.join(".ahe-sweep").exists());
+        assert!(stale_state.exists() && stale_tokens.exists());
+        let config: LifecycleConfig =
+            serde_json::from_str(r#"{"retention":{"session_ttl_secs":3600}}"#).unwrap();
+        let first = fire_configured(&spec, &json!({}), "live", None, &config);
+        let second = fire_configured(&spec, &json!({}), "live", None, &config);
 
         assert!(first.fired);
         assert_eq!(
