@@ -203,7 +203,11 @@ impl State {
                         // that could not be made private is never payload
                         // for the rename below.
                         if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(mode)) {
-                            let _ = std::fs::remove_file(&tmp);
+                            if std::fs::remove_file(&tmp)
+                                .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                            {
+                                eprintln!("ahe: staging cleanup failed");
+                            }
                             return Err(e);
                         }
                     }
@@ -211,7 +215,11 @@ impl State {
                         .write_all(body.as_bytes())
                         .and_then(|()| std::fs::rename(&tmp, State::path_in(dir, session)));
                     if let Err(e) = result {
-                        let _ = std::fs::remove_file(&tmp);
+                        if std::fs::remove_file(&tmp)
+                            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                        {
+                            eprintln!("ahe: staging cleanup failed");
+                        }
                         return Err(e);
                     }
                     return Ok(());
@@ -272,7 +280,13 @@ impl State {
                 "state lock unavailable — refusing an unserialized commit",
             ));
         };
-        let mut fresh = State::load(dir, session);
+        let path = State::path_in(dir, session);
+        let mut fresh = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<State>(&bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(error) => return Err(error),
+        };
         let before = fresh.clone();
         for op in ops {
             fresh.replay(op);
@@ -302,6 +316,7 @@ pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
         }
         // SAFETY: geteuid and access have no failure mode beyond their
         // return values.
+        // SAFETY: geteuid takes no arguments or buffers.
         let euid = unsafe { geteuid() };
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -349,6 +364,7 @@ pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
                     // the failure stands. W_OK|X_OK.
                     let in_reach = std::ffi::CString::new(parent.as_os_str().as_bytes())
                         .ok()
+                        // SAFETY: The CString stays alive for the synchronous access check.
                         .is_some_and(|name| unsafe { access(name.as_ptr(), 3) } == 0);
                     if in_reach {
                         return Err(error);
@@ -400,7 +416,11 @@ pub(crate) struct StateLock(std::path::PathBuf);
 #[cfg(not(unix))]
 impl Drop for StateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if std::fs::remove_file(&self.0).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            let _stderr_closed =
+                std::io::Write::write_all(&mut std::io::stderr(), b"ahe: lock cleanup failed\n")
+                    .is_err();
+        }
     }
 }
 
@@ -433,6 +453,7 @@ fn flock_exclusive(fd: i32, nonblocking: bool) -> Result<bool, std::io::Error> {
     const EWOULDBLOCK: i32 = 11;
     let op = LOCK_EX | if nonblocking { LOCK_NB } else { 0 };
     loop {
+        // SAFETY: fd belongs to the open lock file for the duration of flock.
         if unsafe { flock(fd, op) } == 0 {
             return Ok(true);
         }
@@ -1078,17 +1099,24 @@ pub(crate) fn kill_tree(child: &mut Child) {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     const SIGKILL: i32 = 9;
-    unsafe {
-        kill(-(child.id() as i32), SIGKILL);
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: only a positive child identifier may designate its own group.
+        if pid > 0 && unsafe { kill(-pid, SIGKILL) } == 0 {
+            return;
+        }
     }
-    let _ = child.kill();
+    if child.kill().is_err() {
+        eprintln!("failed to terminate hook child");
+    }
 }
 
 #[cfg(not(unix))]
 pub(crate) fn kill_tree(child: &mut Child) {
     // std exposes no job-object equivalent; the direct child is killed and
     // the bounded drain abandonment keeps the deadline honest.
-    let _ = child.kill();
+    if child.kill().is_err() {
+        eprintln!("failed to terminate hook child");
+    }
 }
 
 /// A pipe helper thread whose completion is observable: the owner can
@@ -1107,7 +1135,7 @@ impl Helper {
     pub(crate) fn spawn(f: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> Helper {
         let (tx, done) = mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let _ = tx.send(f());
+            let _receiver_closed = tx.send(f()).is_err();
         });
         Helper { handle, done }
     }
@@ -1115,7 +1143,9 @@ impl Helper {
     /// The helper provably finished (its channel signalled) — joining is
     /// immediate.
     pub(crate) fn join(self) {
-        let _ = self.handle.join();
+        if self.handle.join().is_err() {
+            eprintln!("ahe: helper join failed");
+        }
     }
 
     /// Bound the wait; an unfinished helper is detached rather than
@@ -1125,7 +1155,9 @@ impl Helper {
     pub(crate) fn join_bounded(self, within: Duration) -> Option<std::io::Result<()>> {
         match self.done.recv_timeout(within) {
             Ok(result) => {
-                let _ = self.handle.join();
+                if self.handle.join().is_err() {
+                    return Some(Err(std::io::Error::other("hook helper panicked")));
+                }
                 Some(result)
             }
             Err(_) => None,
@@ -1221,7 +1253,7 @@ fn run_child(
     let reader = Helper::spawn(move || {
         let mut b = Vec::new();
         let r = out.read_to_end(&mut b).map(|_| b);
-        let _ = tx.send(r);
+        let _receiver_closed = tx.send(r).is_err();
         Ok(())
     });
     let t0 = Instant::now();
@@ -1270,7 +1302,9 @@ fn run_child(
             // engine is embedded rather than exiting immediately; the dead
             // tree's pipe then reaches EOF and the helpers finish instead of
             // accumulating unread output.
-            let _ = child.wait();
+            if child.wait().is_err() {
+                v.push("run: failed to reap hook child".into());
+            }
             let drained = rx.recv_timeout(Duration::from_secs(1)).is_ok();
             finish(reader, writer, drained);
             if capped {
@@ -1290,7 +1324,9 @@ fn run_child(
         }
         Exit::Failed(e) => {
             kill_tree(&mut child);
-            let _ = child.wait();
+            if child.wait().is_err() {
+                v.push("run: failed to reap hook child".into());
+            }
             let drained = rx.recv_timeout(Duration::from_secs(1)).is_ok();
             finish(reader, writer, drained);
             v.push(format!("run {head}: wait failed: {e}"));
@@ -1334,7 +1370,9 @@ fn run_child(
                     // abandoning the drain would leave a thread buffering
                     // unconsumed output.
                     kill_tree(&mut child);
-                    let _ = child.wait();
+                    if child.wait().is_err() {
+                        v.push("run: failed to reap hook child".into());
+                    }
                     let drained = rx.recv_timeout(Duration::from_secs(1)).is_ok();
                     finish(reader, writer, drained);
                     if capped {
@@ -2278,7 +2316,9 @@ mod tests {
     #[test]
     fn a_timed_out_child_takes_its_process_group_down() {
         let marker = std::env::temp_dir().join(format!("ahe-pgrp-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
+        assert!(
+            !std::fs::remove_file(&marker).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
         let argv: Vec<crate::model::ArgvItem> = vec![
             "/bin/sh".into(),
             "-c".into(),
@@ -2315,7 +2355,9 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let _ = std::fs::remove_file(&marker);
+        assert!(
+            !std::fs::remove_file(&marker).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
         assert!(!alive, "descendant {pid} outlived the timed-out child");
     }
 
@@ -2411,6 +2453,41 @@ mod tests {
     /// neither counter is lost to last-writer-wins, and a commit that
     /// changed nothing does not rewrite the file.
     #[test]
+    fn commit_ops_refuses_to_overwrite_corrupt_or_unreadable_snapshot() {
+        let dir = std::env::temp_dir().join(format!("ahe-commit-err-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        let session = "s1";
+        let ops = vec![StateOp::CounterAdd {
+            name: "seen".into(),
+            delta: 1,
+        }];
+
+        // Missing file still initializes cleanly.
+        assert!(State::commit_ops(&dir, session, &ops).unwrap());
+        let path = State::path_in(&dir, session);
+
+        // Corrupt JSON fails commit_ops without overwriting the file.
+        let corrupt = "{not valid json";
+        std::fs::write(&path, corrupt).unwrap();
+        let err =
+            State::commit_ops(&dir, session, &ops).expect_err("corrupt JSON must fail commit");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+        // Read-only load keeps its documented fallback.
+        assert_eq!(State::load(&dir, session), State::default());
+
+        // Unreadable snapshot (directory at the file path) fails commit_ops untouched.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(State::commit_ops(&dir, session, &ops).is_err());
+        assert!(path.is_dir());
+        assert_eq!(State::load(&dir, session), State::default());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
     fn commit_ops_replays_concurrent_writers() {
         let dir = std::env::temp_dir().join(format!("ahe-ops-{}", std::process::id()));
         let session = "s1";
@@ -2450,7 +2527,9 @@ mod tests {
 
         // A no-change commit reports false and rewrites nothing.
         assert!(!State::commit_ops(&dir, session, &[]).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2473,7 +2552,9 @@ mod tests {
         assert!(state.checkpoints.is_empty(), "legacy checkpoint leaked");
         assert!(state.counters.is_empty(), "legacy once-fence leaked");
         assert!(legacy.exists(), "the ambiguous snapshot stays untouched");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]

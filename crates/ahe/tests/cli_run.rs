@@ -72,7 +72,7 @@ fn run_lowers_a_stop_hook_onto_the_devin_surface() {
         state_dir.join(".ahe-state/s-s1.json").exists(),
         "session state not persisted"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn once_fence_fires_only_on_the_first_event_of_a_session() {
         !second.contains("remember this"),
         "once step re-fired: {second}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn timeout_budget_bounds_the_stdout_drain_of_an_exited_child() {
         stderr.contains("draining stdout"),
         "missing drain diagnostic: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn fail_closed_delivers_a_denial_when_the_program_is_missing() {
         stderr.contains("unreadable") || stderr.contains("violation"),
         "stderr: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn fail_closed_denies_a_program_that_fails_static_checks() {
         serde_json::from_str(stdout.trim()).expect("stdout is a contract");
     assert_eq!(contract["decision"], "block", "stdout: {stdout}");
     assert!(stderr.contains("check:"), "stderr: {stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[cfg(unix)]
@@ -340,7 +340,7 @@ fn fail_closed_denies_a_timed_out_guard() {
     let (code, stdout, _stderr) = run(&[]);
     assert_eq!(code, 0);
     assert_eq!(stdout.trim(), "{}", "observational mode stays fail-open");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn session_id_encoding_never_collides_two_sessions() {
     );
     // `a/b` must not have created anything outside the state dir.
     assert!(!dir.join("a").exists(), "session escaped the state dir");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[test]
@@ -433,7 +433,7 @@ fn read_only_events_do_not_rewrite_session_state() {
         second.modified().unwrap(),
         "a read-only event rewrote the checkpoint file"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }
 
 #[test]
@@ -484,5 +484,5 @@ fn a_value_option_without_its_argument_is_an_invocation_error() {
     );
     assert_eq!(code, 2, "--session followed by a flag");
     assert!(stderr.contains("requires a value"), "stderr: {stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
 }

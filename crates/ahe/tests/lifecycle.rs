@@ -19,7 +19,7 @@ impl TempHome {
             std::process::id(),
             line!()
         ));
-        let _ = fs::remove_dir_all(&path);
+        assert!(!fs::remove_dir_all(&path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
         fs::create_dir_all(&path).expect("temp home");
         Self { path }
     }
@@ -39,7 +39,11 @@ impl TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if fs::remove_dir_all(&self.path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            let _stderr_closed =
+                std::io::Write::write_all(&mut std::io::stderr(), b"ahe: test cleanup failed\n")
+                    .is_err();
+        }
     }
 }
 

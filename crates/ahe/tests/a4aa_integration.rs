@@ -97,7 +97,13 @@ impl Case {
 
 impl Drop for Case {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if std::fs::remove_dir_all(&self.dir)
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        {
+            let _stderr_closed =
+                std::io::Write::write_all(&mut std::io::stderr(), b"ahe: test cleanup failed\n")
+                    .is_err();
+        }
     }
 }
 

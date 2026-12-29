@@ -23,10 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let contract =
         emit::emit("devin", HookEvent::Stop, &response).map_err(|errors| errors.join("; "))?;
-    assert_eq!(
-        contract["hookSpecificOutput"]["additionalContext"],
-        "Fixture context."
-    );
+    if contract["hookSpecificOutput"]["additionalContext"] != "Fixture context." {
+        return Err("unexpected context".into());
+    }
     let plan = install::adapt(
         &install::harnesses::CODEX.surface,
         &[install::HookDecl {
@@ -37,8 +36,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout: None,
         }],
     );
-    assert_eq!(plan.artifacts.len(), 1);
-    assert_eq!(plan.report[0].support, install::Support::Native);
+    if plan.artifacts.len() != 1
+        || !plan
+            .report
+            .first()
+            .is_some_and(|entry| entry.support == install::Support::Native)
+    {
+        return Err("unexpected installation plan".into());
+    }
     println!(
         "{}",
         serde_json::to_string(&json!({"contract":contract,"installation":plan}))?

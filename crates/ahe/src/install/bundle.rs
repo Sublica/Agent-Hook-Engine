@@ -901,6 +901,7 @@ fn read_ledger_record(root: &Path, relative: &Path) -> io::Result<LedgerRead> {
         // SAFETY: geteuid has no failure mode.
         let owned = meta.is_file()
             && meta.permissions().mode() & 0o077 == 0
+            // SAFETY: geteuid takes no arguments or buffers.
             && meta.uid() == unsafe { geteuid() };
         return Ok(if owned {
             LedgerRead::Trusted(text)
@@ -2146,7 +2147,7 @@ pub fn install_bundle_with(
             path: pending_file.clone(),
             source,
         })?;
-        let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
+        cleanup_empty_dir(root, PENDING_DIR);
         release_install_lock(root, install_lock);
         return Ok(InstallReport {
             name: bundle.name.clone(),
@@ -2167,6 +2168,17 @@ pub fn install_bundle_with(
 /// put so every contender's open resolves to the same lock.
 fn release_install_lock(_root: &Path, lock: crate::eval::StateLock) {
     drop(lock);
+}
+
+fn cleanup_empty_dir(root: &Path, relative: &str) {
+    if remove_dir_confined(root, Path::new(relative)).is_err_and(|error| {
+        !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+        )
+    }) {
+        eprintln!("ahe: installation cleanup failed");
+    }
 }
 
 fn ledger_text(ledger: &Ledger) -> String {
@@ -2712,9 +2724,9 @@ pub fn uninstall_bundle_with(
     }
     // Leave no empty state directories behind — anchored `remove_dir`
     // succeeds only when the directory is already empty.
-    let _ = remove_dir_confined(root, Path::new(LEDGER_DIR));
-    let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
-    let _ = remove_dir_confined(root, Path::new(super::ENGINE_NAMESPACE));
+    cleanup_empty_dir(root, LEDGER_DIR);
+    cleanup_empty_dir(root, PENDING_DIR);
+    cleanup_empty_dir(root, super::ENGINE_NAMESPACE);
     release_install_lock(root, install_lock);
     Ok(report)
 }

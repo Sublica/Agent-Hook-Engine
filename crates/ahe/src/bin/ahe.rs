@@ -100,7 +100,10 @@ const FIRE_VALUE_FLAGS: &[&str] = &["--binding", "--config", "--session", "--sta
 
 fn stdin_payload() -> Value {
     let mut stdin = String::new();
-    std::io::stdin().read_to_string(&mut stdin).unwrap_or(0);
+    if std::io::stdin().read_to_string(&mut stdin).is_err() {
+        eprintln!("ahe: unable to read stdin");
+        std::process::exit(2);
+    }
     serde_json::from_str(&stdin).unwrap_or_else(|_| {
         let mut o = Map::new();
         o.insert("_unparsed".into(), stdin.into());
@@ -385,6 +388,7 @@ mod staged {
         let Ok(name) = c_name(name) else {
             return 0o600;
         };
+        // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
         let fd = unsafe {
             openat(
                 dir.as_raw_fd(),
@@ -395,6 +399,7 @@ mod staged {
         if fd < 0 {
             return 0o600;
         }
+        // SAFETY: The descriptor is newly opened and nonnegative. Ownership transfers to File once.
         let file = unsafe { fs::File::from_raw_fd(fd) };
         use std::os::unix::fs::PermissionsExt;
         file.metadata()
@@ -419,6 +424,7 @@ mod staged {
                 n
             );
             let c = c_name(OsStr::new(&tmp))?;
+            // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
             let fd = unsafe {
                 openat(
                     dir.as_raw_fd(),
@@ -438,15 +444,24 @@ mod staged {
                 }
                 return Err(error);
             }
+            // SAFETY: The descriptor is newly opened and nonnegative. Ownership transfers to File once.
             let mut file = unsafe { fs::File::from_raw_fd(fd) };
             // The restriction is part of the write — a verdict the
             // engine could not make private is never left staged.
             if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode)) {
-                let _ = remove(dir, OsStr::new(&tmp));
+                if remove(dir, OsStr::new(&tmp))
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    eprintln!("ahe: staging cleanup failed");
+                }
                 return Err(e);
             }
             if let Err(e) = file.write_all(text.as_bytes()) {
-                let _ = remove(dir, OsStr::new(&tmp));
+                if remove(dir, OsStr::new(&tmp))
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    eprintln!("ahe: staging cleanup failed");
+                }
                 return Err(e);
             }
             return Ok(OsString::from(tmp));
@@ -460,6 +475,7 @@ mod staged {
     /// Atomically publish the staged temp over the destination — both
     /// names resolved relative to the validated directory handle.
     pub fn rename(dir: &fs::File, tmp: &CStr, name: &CStr) -> io::Result<()> {
+        // SAFETY: Both names remain NUL terminated and the parent directory stays open throughout rename.
         let rc = unsafe {
             renameat(
                 dir.as_raw_fd(),
@@ -478,6 +494,7 @@ mod staged {
     /// Drop a staged temp on the error path — same directory handle.
     pub fn remove(dir: &fs::File, name: &OsStr) -> io::Result<()> {
         let name = c_name(name)?;
+        // SAFETY: The pinned directory and NUL-terminated leaf name outlive this call.
         let rc = unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
         if rc == 0 {
             Ok(())
@@ -518,7 +535,9 @@ fn write_verdict(path: &str, verdict: &Verdict) -> std::io::Result<()> {
         let tmp_name = staged::c_name(&tmp)?;
         let name_c = staged::c_name(&name)?;
         if let Err(e) = staged::rename(&dir, &tmp_name, &name_c) {
-            let _ = staged::remove(&dir, &tmp);
+            if staged::remove(&dir, &tmp).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                eprintln!("ahe: staging cleanup failed");
+            }
             return Err(e);
         }
         Ok(())
@@ -924,7 +943,9 @@ fn main() {
             ),
         );
         if let Some(parent) = std::path::Path::new(sink).parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if std::fs::create_dir_all(parent).is_err() {
+                eprintln!("ahe: write failed");
+            }
         }
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
@@ -935,17 +956,23 @@ fn main() {
         }
         if let Ok(mut f) = options.open(sink) {
             use std::io::Write as _;
-            let _ = writeln!(f, "{}", Value::Object(rec));
+            if writeln!(f, "{}", Value::Object(rec)).is_err() {
+                eprintln!("ahe: write failed");
+            }
         }
     }
     for argv in &rsp.spawns {
         if let Some((head, args)) = argv.split_first() {
-            let _ = std::process::Command::new(head)
+            if std::process::Command::new(head)
                 .args(args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn();
+                .spawn()
+                .is_err()
+            {
+                eprintln!("ahe: spawn failed");
+            }
         }
     }
     for v in &rsp.violations {

@@ -536,6 +536,7 @@ mod anchored {
             return Err(last());
         }
         // The descriptor is exclusively owned from this point.
+        // SAFETY: The descriptor is newly opened and nonnegative. Ownership transfers to File once.
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
@@ -552,26 +553,31 @@ mod anchored {
     fn open_dir_at(dirfd: RawFd, name: &CStr, create: bool) -> io::Result<fs::File> {
         use oflags::*;
         let flags = RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC;
+        // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
         let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
         if fd < 0 {
             let error = last();
             if !(create && error.kind() == io::ErrorKind::NotFound) {
                 return Err(error);
             }
+            // SAFETY: name is a live CString relative to the pinned directory descriptor.
             if unsafe { mkdirat(dirfd, name.as_ptr(), 0o700) } != 0 {
                 let error = last();
                 if error.kind() != io::ErrorKind::AlreadyExists {
                     return Err(error);
                 }
             }
+            // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
             let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
             let file = from_fd(fd)?;
+            // SAFETY: The parent descriptor is borrowed from a live directory File.
             if unsafe { fsync(dirfd) } != 0 {
                 return Err(last());
             }
             return Ok(file);
         }
         let file = from_fd(fd)?;
+        // SAFETY: The parent descriptor is borrowed from a live directory File.
         if create && unsafe { fsync(dirfd) } != 0 {
             return Err(last());
         }
@@ -582,6 +588,7 @@ mod anchored {
     /// root's own name cannot move the anchor.
     fn anchor(root: &Path) -> io::Result<fs::File> {
         let path = c_name(root.as_os_str())?;
+        // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
         let fd = unsafe {
             openat(
                 AT_FDCWD,
@@ -648,10 +655,12 @@ mod anchored {
 
     fn errno() -> *mut i32 {
         #[cfg(target_os = "macos")]
+        // SAFETY: The OS supplies a thread-local errno pointer for the calling thread.
         unsafe {
             __error()
         }
         #[cfg(target_os = "linux")]
+        // SAFETY: The OS supplies a thread-local errno pointer for the calling thread.
         unsafe {
             __errno_location()
         }
@@ -664,33 +673,41 @@ mod anchored {
     pub(super) fn list_beneath(root: &Path, relative: &Path) -> io::Result<Vec<String>> {
         const F_DUPFD_CLOEXEC: i32 = if cfg!(target_os = "linux") { 1030 } else { 67 };
         let dir = open_beneath(root, relative, false)?;
+        // SAFETY: The live directory is borrowed and F_DUPFD_CLOEXEC returns a separate descriptor.
         let dup = unsafe { fcntl(dir.as_raw_fd(), F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             return Err(last());
         }
+        // SAFETY: dup is a fresh descriptor, transferred to DIR only on success.
         let dirp = unsafe { fdopendir(dup) };
         if dirp.is_null() {
             let error = last();
+            // SAFETY: fdopendir failed so its caller still owns the duplicate.
             unsafe { libc_close(dup) };
             return Err(error);
         }
         struct DirGuard(*mut std::ffi::c_void);
         impl Drop for DirGuard {
             fn drop(&mut self) {
+                // SAFETY: This guard uniquely owns the non-null DIR and releases it exactly once.
                 unsafe { closedir(self.0) };
             }
         }
         let _guard = DirGuard(dirp);
         let mut names = Vec::new();
         loop {
+            // SAFETY: The errno slot belongs to this thread and is used immediately.
             unsafe { *errno() = 0 };
+            // SAFETY: The guard keeps DIR open and no other thread iterates this stream.
             let entry = unsafe { readdir(dirp) };
             if entry.is_null() {
+                // SAFETY: The errno slot belongs to this thread and is used immediately.
                 if unsafe { *errno() } != 0 {
                     return Err(last());
                 }
                 return Ok(names);
             }
+            // SAFETY: readdir just returned a non-null entry. Copy its terminated name before advancing the stream.
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr().cast()) }
                 .to_string_lossy()
                 .into_owned();
@@ -730,6 +747,7 @@ mod anchored {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
         let fd = unsafe {
             openat(
                 dir.as_raw_fd(),
@@ -777,6 +795,7 @@ mod anchored {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
         let fd = unsafe {
             openat(
                 dir.as_raw_fd(),
@@ -811,6 +830,7 @@ mod anchored {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
         let fd = unsafe {
             openat(
                 dir.as_raw_fd(),
@@ -844,6 +864,7 @@ mod anchored {
         // must fail the metadata read, not park the write.
         #[cfg(unix)]
         let mode = {
+            // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
             let fd = unsafe {
                 openat(
                     dirfd,
@@ -870,6 +891,7 @@ mod anchored {
                 ".{leaf}.ahe-tmp-{}-{n}",
                 std::process::id()
             )))?;
+            // SAFETY: The path is a live NUL-terminated CString. The returned descriptor is checked before ownership transfer.
             let fd = unsafe {
                 openat(
                     dirfd,
@@ -894,6 +916,7 @@ mod anchored {
                         // disagreeing about what the write was.
                         file.sync_all()?;
                         let renamed =
+                            // SAFETY: Both names remain NUL terminated and the parent directory stays open throughout rename.
                             unsafe { renameat(dirfd, tmp_name.as_ptr(), dirfd, name.as_ptr()) };
                         if renamed != 0 {
                             return Err(last());
@@ -908,6 +931,7 @@ mod anchored {
                         Ok(())
                     })();
                     if outcome.is_err() {
+                        // SAFETY: The pinned directory and NUL-terminated leaf name outlive this call.
                         unsafe {
                             unlinkat(dirfd, tmp_name.as_ptr(), 0);
                         }
@@ -929,6 +953,7 @@ mod anchored {
     pub(super) fn remove_beneath(root: &Path, relative: &Path) -> io::Result<()> {
         let (parent, name) = split(relative)?;
         let dir = open_beneath(root, &parent, false)?;
+        // SAFETY: The pinned directory and NUL-terminated leaf name outlive this call.
         if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             return Err(last());
         }
@@ -952,6 +977,7 @@ mod anchored {
         const AT_REMOVEDIR: i32 = 0x200;
         let (parent, name) = split(relative)?;
         let dir = open_beneath(root, &parent, false)?;
+        // SAFETY: The pinned directory and NUL-terminated leaf name outlive this call.
         if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), AT_REMOVEDIR) } != 0 {
             return Err(last());
         }
@@ -2144,7 +2170,8 @@ mod tests {
 
     fn restore_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("ahe-restore-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(!std::fs::remove_dir_all(&root)
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
         std::fs::create_dir_all(&root).expect("restore root");
         root
     }
@@ -2178,7 +2205,8 @@ mod tests {
             std::fs::read_to_string(root.join("doc.json")).unwrap(),
             "baseline\n"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(!std::fs::remove_dir_all(&root)
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
     }
 
     #[test]
@@ -2210,7 +2238,8 @@ mod tests {
             std::fs::read_to_string(root.join("doc.json")).unwrap(),
             "moved-on\n"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(!std::fs::remove_dir_all(&root)
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
     }
 
     #[test]
@@ -2250,6 +2279,7 @@ mod tests {
         });
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].1.contains("journal"), "{failures:?}");
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(!std::fs::remove_dir_all(&root)
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
     }
 }

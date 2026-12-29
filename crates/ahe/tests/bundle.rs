@@ -38,7 +38,7 @@ impl TempHome {
             std::process::id(),
             line!()
         ));
-        let _ = fs::remove_dir_all(&path);
+        assert!(!fs::remove_dir_all(&path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
         fs::create_dir_all(&path).expect("temp home");
         Self { path }
     }
@@ -101,7 +101,11 @@ impl TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if fs::remove_dir_all(&self.path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            let _stderr_closed =
+                std::io::Write::write_all(&mut std::io::stderr(), b"ahe: test cleanup failed\n")
+                    .is_err();
+        }
     }
 }
 
@@ -1490,7 +1494,7 @@ fn a_rolled_back_write_never_confers_ownership() {
             mode: WriteMode::JsonMerge { at: "x".to_owned() },
         },
     ];
-    let _ = install_bundle(home.path(), &manifest);
+    let _attempt = install_bundle(home.path(), &manifest);
     assert!(!home.exists("extra.txt"), "rollback reverted the write");
 
     // The pending record — if any survived — must not carry a stale
@@ -2737,7 +2741,7 @@ fn case_insensitive(home: &TempHome) -> bool {
     let upper = home.path().join("case-probe.TMP");
     fs::write(&upper, "x").unwrap();
     let insensitive = home.path().join("case-probe.tmp").exists();
-    let _ = fs::remove_file(upper);
+    assert!(!fs::remove_file(upper).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
     insensitive
 }
 
@@ -3039,7 +3043,7 @@ fn folds_unicode_names(home: &TempHome) -> bool {
     let kelvin = home.path().join("fold-probe-s\u{212a}ills.tmp");
     fs::write(&kelvin, "x").unwrap();
     let folds = home.path().join("fold-probe-skills.tmp").exists();
-    let _ = fs::remove_file(kelvin);
+    assert!(!fs::remove_file(kelvin).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
     folds
 }
 

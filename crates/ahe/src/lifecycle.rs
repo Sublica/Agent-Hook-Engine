@@ -741,7 +741,7 @@ fn claim_token(
             };
             if let Err(e) = written {
                 drop(file);
-                let _ = std::fs::remove_file(&path);
+                check_cleanup(std::fs::remove_file(&path));
                 return Err(e);
             }
             Ok(Claim::Claimed(path))
@@ -1067,7 +1067,7 @@ fn claim_guard(
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let _ = std::fs::write(&marker, format!("{status}:{slots}\n"));
+            std::fs::write(&marker, format!("{status}:{slots}\n"))?;
             Ok(GuardClaim::Guarded { settled, vetoed })
         }
     }
@@ -1183,7 +1183,7 @@ fn run_command(
     let reader = eval::Helper::spawn(move || {
         let mut buffer = Vec::new();
         let read = out.read_to_end(&mut buffer).map(|_| buffer);
-        let _ = tx.send(read);
+        let _receiver_closed = tx.send(read).is_err();
         Ok(())
     });
     let t0 = std::time::Instant::now();
@@ -1281,7 +1281,9 @@ fn finish_command(
     diagnostics: &mut Vec<String>,
 ) {
     eval::kill_tree(child);
-    let _ = child.wait();
+    if child.wait().is_err() {
+        eprintln!("ahe: child wait failed");
+    }
     let done = rx.recv_timeout(Duration::from_secs(1)).is_ok();
     if done {
         reader.join();
@@ -1430,7 +1432,7 @@ fn run_curl(
             .take(CURL_STDOUT_LIMIT as u64 + 1)
             .read_to_end(&mut buffer)
             .map(|_| buffer);
-        let _ = tx.send(read);
+        let _receiver_closed = tx.send(read).is_err();
         Ok(())
     });
     let overflowed = |read: &std::io::Result<Vec<u8>>| matches!(read, Ok(bytes) if bytes.len() > CURL_STDOUT_LIMIT);
@@ -2051,9 +2053,9 @@ pub fn fire_with_config(
                         // exhaustion — the record was written under this
                         // same lock.
                         if matches!(spec.binding.guard, Guard::AtMost { .. }) {
-                            let _ = std::fs::remove_file(
+                            check_cleanup(std::fs::remove_file(
                                 dir.join(format!("{}.exhausted", token_base(spec))),
-                            );
+                            ));
                         }
                     }
                     Some(_release_lock) => {
@@ -2197,7 +2199,9 @@ fn sweep_state_dir(dir: &Path, session: &str, ttl: u64, now: u64) {
     {
         return;
     }
-    let _ = std::fs::write(&marker, now.to_string());
+    if std::fs::write(&marker, now.to_string()).is_err() {
+        eprintln!("ahe: write failed");
+    }
 
     let current_state = State::path_in(dir, session);
     let current_tokens = eval::encode_component(session);
@@ -2241,7 +2245,7 @@ fn sweep_state_dir(dir: &Path, session: &str, ttl: u64, now: u64) {
             // Reclaim only inside this session's lock — a live holder
             // keeps its state; activity evidence is re-read inside it.
             if stale(&path) {
-                let _ = std::fs::remove_file(&path);
+                check_cleanup(std::fs::remove_file(&path));
             }
         }
     }
@@ -2295,7 +2299,7 @@ fn sweep_state_dir(dir: &Path, session: &str, ttl: u64, now: u64) {
             // a later claim reuse the path and collect the original
             // delivery's verdict.
             if all_stale && !has_live_claim(&path) {
-                let _ = std::fs::remove_dir_all(&path);
+                check_cleanup(std::fs::remove_dir_all(&path));
             }
         }
     }
@@ -2307,7 +2311,7 @@ fn sweep_state_dir(dir: &Path, session: &str, ttl: u64, now: u64) {
                 continue;
             };
             if meta.is_file() && stale(&entry.path()) {
-                let _ = std::fs::remove_file(entry.path());
+                check_cleanup(std::fs::remove_file(entry.path()));
             }
         }
     }
@@ -2339,6 +2343,7 @@ fn has_live_claim(dir: &Path) -> bool {
                         };
                         // kill(pid, 0) probes existence — EPERM still
                         // means the process is alive, just not ours.
+                        // SAFETY: The validated integer PID is passed by value, with no pointers.
                         (unsafe { kill(pid, 0) }) == 0
                             || std::io::Error::last_os_error().raw_os_error() == Some(1)
                     })
@@ -2352,6 +2357,12 @@ fn has_live_claim(dir: &Path) -> bool {
 #[cfg(not(unix))]
 fn has_live_claim(_dir: &Path) -> bool {
     false
+}
+
+fn check_cleanup(result: std::io::Result<()>) {
+    if result.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+        eprintln!("ahe: lifecycle cleanup failed");
+    }
 }
 
 #[cfg(test)]
@@ -2537,7 +2548,9 @@ mod tests {
             state.counters.get("lifecycle.s-ops.s-receipt.fired"),
             Some(&1)
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2583,7 +2596,9 @@ mod tests {
 
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 4, "2 capped + 2 per-turn fires");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2618,7 +2633,9 @@ mod tests {
         let second = fire(&spec, &payload, "s1", None);
         assert_eq!(first.skipped, Some(Skip::ConditionFalse));
         assert!(second.fired);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2647,7 +2664,9 @@ mod tests {
             hso.get("additionalContext").and_then(Value::as_str),
             Some("remember to checkpoint")
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2745,7 +2764,9 @@ mod tests {
         );
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2789,7 +2810,9 @@ mod tests {
         }
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2855,7 +2878,9 @@ mod tests {
         );
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2916,7 +2941,9 @@ mod tests {
         );
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2959,7 +2986,9 @@ mod tests {
         // delivery takes it instead of inheriting a stale exhaustion.
         std::fs::remove_file(tokens.join("s-ops%00capped.1")).unwrap();
         assert!(fire(&spec, &payload, "s1", None).fired);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -2999,7 +3028,9 @@ mod tests {
         // The claimed slot was released — no token remains held.
         let tokens = token_dir(&dir, "s1");
         assert!(!tokens.join("s-ops%00call.once").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3026,7 +3057,9 @@ mod tests {
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert_eq!(outcome.contract["decision"], "block");
         assert!(!outcome.fired);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3097,7 +3130,9 @@ mod tests {
         std::fs::write(tokens.join("s-ops%00gate.once"), "confirmed\n").unwrap();
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert_eq!(outcome.contract["decision"], "block");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3124,7 +3159,9 @@ mod tests {
         };
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert_eq!(outcome.contract["decision"], "block");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3159,7 +3196,9 @@ mod tests {
         let outcome = fire(&spec(HookEvent::Stop), &json!({}), "s2", None);
         assert_eq!(outcome.contract["decision"], "stop");
         assert!(outcome.fired);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3196,7 +3235,9 @@ mod tests {
             !tokens.join("s-ops%00call.exhausted").exists(),
             "a fresh claim drops the stale exhaustion record"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3233,7 +3274,9 @@ mod tests {
             hso.get("additionalContext").and_then(Value::as_str),
             Some("note")
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3429,7 +3472,9 @@ mod tests {
         // A dead claimant's dir is reclaimable.
         std::fs::write(&token, "ahe-claim-99999999-0-0").unwrap();
         assert!(!has_live_claim(&tokens));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -3519,7 +3564,9 @@ mod tests {
         assert!(!stale_state.exists(), "stale state file reclaimed");
         assert!(!stale_tokens.exists(), "stale token dir reclaimed");
         assert!(token_dir(&dir, "live").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !std::fs::remove_dir_all(&dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
