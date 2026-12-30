@@ -13,6 +13,3 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
-# Temporary local overrides until the patched crates are published.
-[patch.crates-io]
-aor-defense-core = { path = "../AgentOps-Runtime/crates/aor-defense-core" }
