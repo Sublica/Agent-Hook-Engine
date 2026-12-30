@@ -73,6 +73,13 @@ One `ahe` crate contains the shared library modules and the CLI:
   fallback when a point is not carried
 - `verdict` — the versioned host-independent conclusion (`ahe.verdict.v1`):
   delivered decision, block reasons, violations, emission/timeout state
+- `defense` — multi-harness `PreToolUse` defense hook compilation and
+  transactional mounting (`defense_operators`, `plan_defense_hooks`,
+  `apply_defense_plan`, `mount_defense_hooks`, `unmount_defense_hooks`,
+  enforcing OpenCode/Kilo Code plugins, and declarative
+  `build_anti_tamper_scope`), re-exporting shell/self-tamper/wire-outcome
+  primitives from [`aor-defense-core`](https://crates.io/crates/aor-defense-core)
+  alongside host symlink helper `resolve_existing_ancestors`
 - `bin/ahe` — the invocation entrypoints: `ahe run` (stdin payload → run →
   contract JSON on stdout; state persists per session under `--state-dir`;
   optional `--timeout-ms` bounds evaluation and `--verdict` writes the

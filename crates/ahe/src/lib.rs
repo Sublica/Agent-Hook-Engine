@@ -13,6 +13,7 @@
 pub mod caps;
 pub mod check;
 mod context;
+pub mod defense;
 pub use a4aa::hooks::runtime::{emit, freshness, ActionKind, HookEvent, Support};
 pub mod eval;
 pub mod install;

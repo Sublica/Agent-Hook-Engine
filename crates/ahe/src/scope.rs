@@ -230,7 +230,10 @@ impl<'s> PreparedRule<'s> {
         let mut unevaluable = Vec::new();
         let dimensions = [
             self.tool.as_ref().map(|re| {
-                match eval::lookup(p, "tool_name").and_then(Value::as_str) {
+                match ["tool_name", "toolName", "toolCall.name", "tool_call.name"]
+                    .iter()
+                    .find_map(|path| eval::lookup(p, path).and_then(Value::as_str))
+                {
                     Some(tool) => re_match(re, tool, "tool"),
                     None => Predicate::Unevaluable("tool: payload carries no tool_name".into()),
                 }
