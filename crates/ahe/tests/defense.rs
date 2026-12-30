@@ -539,3 +539,49 @@ fn render_hook_outcome_abstains_when_clean_and_emits_exact_per_harness_denials()
     assert_eq!(opencode_block.stdout["decision"], "block");
     assert_eq!(opencode_block.stderr.as_deref(), Some("root_delete"));
 }
+
+#[test]
+fn explicit_workspace_repo_and_home_mounts_have_independent_ledgers() {
+    let ws = TempDir::new("workspace");
+    let home = TempDir::new("isolated-home");
+    let repo = ws.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let project = DefenseHookConfig::for_binary("guard", "/opt/guard", &["hook-check"])
+        .with_targets(["codex"]);
+    let personal = project.clone().with_targets(["claude"]);
+    let roots = [
+        (ws.path(), &project),
+        (repo.as_path(), &project),
+        (home.path(), &personal),
+    ];
+    for repeat in [false, true] {
+        let reports = ahe::defense::mount_defense_hooks_at_roots(roots).unwrap();
+        assert_eq!(reports.len(), 3);
+        assert!(reports.iter().all(|report| report.reinstalled == repeat));
+    }
+    for root in [ws.path(), repo.as_path()] {
+        let data = fs::read_to_string(root.join(".codex/hooks.json")).unwrap();
+        assert!(data.contains("PreToolUse") && data.contains("hook-check --harness codex"));
+        assert!(!root.join(".claude/settings.json").exists());
+    }
+    assert!(home.path().join(".claude/settings.json").is_file());
+    assert!(!home.path().join(".codex/hooks.json").exists());
+    for (root, config) in roots {
+        unmount_defense_hooks(root, &config.bundle_name).unwrap();
+    }
+    assert!(!ws.path().join(".codex/hooks.json").exists());
+}
+
+#[test]
+fn claude_commands_and_plugins_are_protected_in_scope_and_patch_headers() {
+    let scope = build_anti_tamper_scope(&SelfTamperPolicy::new());
+    for input in [
+        json!({"tool_name":"Write","tool_input":{"file_path":".claude/commands/a.md"}}),
+        json!({"tool_name":"apply_patch","tool_input":{"command":"*** Update File: .claude/plugins/tool.js"}}),
+    ] {
+        assert_eq!(
+            scope.evaluate(&input, &State::default()).decision,
+            Decision::Block
+        );
+    }
+}

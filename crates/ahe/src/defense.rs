@@ -892,6 +892,26 @@ pub fn mount_defense_hooks(
     install_bundle_with(root, &defense_bundle(config), &ops)
 }
 
+/// Mount explicit workspace, repository or isolated home targets. Each root
+/// has its own config and uninstall ledger. Preflight every root before writing.
+/// Transactions are per root, so earlier mounts survive a later I/O failure
+/// and the same request can be retried idempotently. Never infer a user's HOME.
+pub fn mount_defense_hooks_at_roots<'a>(
+    roots: impl IntoIterator<Item = (&'a Path, &'a DefenseHookConfig)>,
+) -> Result<Vec<InstallReport>, InstallError> {
+    let roots: Vec<_> = roots.into_iter().collect();
+    for (root, config) in &roots {
+        let conflicts = defense_conflicts(root, config).map_err(InstallError::Invalid)?;
+        if !conflicts.is_empty() {
+            return Err(InstallError::Conflicts(conflicts));
+        }
+    }
+    roots
+        .into_iter()
+        .map(|(root, config)| mount_defense_hooks(root, config))
+        .collect()
+}
+
 /// Remove a previously mounted defense bundle from `root`, restoring host
 /// configuration files byte-for-byte.
 pub fn unmount_defense_hooks(
@@ -931,7 +951,7 @@ pub fn build_anti_tamper_scope(policy: &SelfTamperPolicy) -> Scope {
         r"(?i)(^|[/\\])\.ahe([/\\]|$)".to_owned(),
         r"(?i)(^|[/\\])\.codex([/\\]|$)".to_owned(),
         r"(?i)(^|[/\\])\.gemini([/\\]|$)".to_owned(),
-        r"(?i)(^|[/\\])\.claude([/\\](settings|hooks)[^/\\]*)?$".to_owned(),
+        r"(?i)(^|[/\\])\.claude([/\\]|$)".to_owned(),
         r"(?i)(^|[/\\])\.cursor([/\\](hooks[^/\\]*|mcp\.json))?$".to_owned(),
         r"(?i)(^|[/\\])\.opencode([/\\](plugins?|opencode\.json[^/\\]*))?([/\\]|$)".to_owned(),
         r"(?i)(^|[/\\])\.config[/\\]opencode([/\\](plugins?|opencode\.json[^/\\]*))?([/\\]|$)"
@@ -985,7 +1005,7 @@ pub fn build_anti_tamper_scope(policy: &SelfTamperPolicy) -> Scope {
         tool: Some(r"(?i)^(apply_patch|patch|apply_diff)$".to_owned()),
         path: None,
         args: Some(Expr::Matches {
-            re: r"(?im)^\s*(\*\*\*\s+(Add|Update|Delete)\s+File:|\*\*\*\s+Move\s+to:|\+\+\+\s+[ab]/)[^\r\n]*(\.claude[/\\](settings|hooks)|\.codex[/\\]|\.gemini[/\\]|\.cursor[/\\]hooks|\.opencode[/\\]|\.config[/\\](opencode|kilo|devin)|\.ahe[/\\]|\.git[/\\](hooks|config)|\.mcp\.json)".to_owned(),
+            re: r"(?im)^\s*(\*\*\*\s+(Add|Update|Delete)\s+File:|\*\*\*\s+Move\s+to:|\+\+\+\s+[ab]/)[^\r\n]*(\.claude[/\\]|\.codex[/\\]|\.gemini[/\\]|\.cursor[/\\]hooks|\.opencode[/\\]|\.config[/\\](opencode|kilo|devin)|\.ahe[/\\]|\.git[/\\](hooks|config)|\.mcp\.json)".to_owned(),
             on: Box::new(Expr::First {
                 args: vec![
                     Expr::Payload {
